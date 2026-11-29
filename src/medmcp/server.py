@@ -94,6 +94,7 @@ from medmcp import (
     riskcheck,
     runrecord,
     runs,
+    scriptcapture,
     sessions,
     settings,
     share,
@@ -4442,13 +4443,18 @@ class _ChatConnection:
                         self._record_tool_call(tc_id, info, status)
                     if not replay and settings.load_provenance_enabled():
                         event_info = info
+                        names = [str(s["name"]) for s in self.servers]
                         with contextlib.suppress(Exception):
                             await asyncio.to_thread(
                                 lambda: provenance.record_tool_event(
-                                    self.canonical_id,
-                                    tc_id,
-                                    event_info,
-                                    [str(s["name"]) for s in self.servers],
+                                    self.canonical_id, tc_id, event_info, names
+                                )
+                            )
+                        # Code the assistant wrote and ran is kept as a file of its own.
+                        with contextlib.suppress(Exception):
+                            await asyncio.to_thread(
+                                lambda: scriptcapture.capture(
+                                    self.canonical_id, tc_id, event_info, names, WORKSPACE_ROOT
                                 )
                             )
                     # A settled call's state (incl. its full rawOutput) is no

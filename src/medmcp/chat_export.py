@@ -25,7 +25,7 @@ from typing import cast
 
 from markdown_it import MarkdownIt
 
-from medmcp import provenance
+from medmcp import provenance, scriptcapture
 from medmcp.acp import JsonDict
 from medmcp.workspace_note import display_content_text, strip_workspace_note
 
@@ -182,6 +182,7 @@ def render_chat_html(
     meta_html = "".join(
         f"<div><dt>{html.escape(k)}</dt><dd>{html.escape(v)}</dd></div>" for k, v in meta_rows if v
     )
+    scripts = _scripts_section(session_id)
     report = ""
     if manifest or events:
         report = (
@@ -193,8 +194,58 @@ def render_chat_html(
         title=html.escape(heading),
         meta=meta_html,
         body="\n".join(body),
-        report=report,
+        report=scripts + report,
     )
+
+
+# Kept code is shown whole up to this many characters (outputs are clipped harder).
+MAX_CODE_CHARS = 200_000
+
+
+def _clip_code(text: str) -> str:
+    if len(text) <= MAX_CODE_CHARS:
+        return text
+    return text[:MAX_CODE_CHARS] + f"\n… [{len(text) - MAX_CODE_CHARS} more characters]"
+
+
+def _scripts_section(session_id: str) -> str:
+    """The code the assistant wrote and ran in this chat (kept by medmcp.scriptcapture)."""
+    entries = scriptcapture.read_index(session_id)
+    if not entries:
+        return ""
+    parts = [
+        '<section class="appendix"><h2>Code the assistant wrote</h2>'
+        "<p>Each was run on the user's approval and is "
+        f"<strong>{html.escape(scriptcapture.LABEL)}</strong>.</p>"
+    ]
+    for entry in entries:
+        meta = [str(entry.get("ts") or "")[:19].replace("T", " "), str(entry.get("tool") or "")]
+        if entry.get("permission_decision"):
+            meta.append(f"approval: {entry['permission_decision']}")
+        if entry.get("exit_code") is not None:
+            meta.append(f"exit code {entry['exit_code']}")
+        elif entry.get("status"):
+            meta.append(str(entry["status"]))
+        for f in cast("list[JsonDict]", entry.get("files") or []):
+            rel = str(f.get("file") or "")
+            code = scriptcapture.read_script(session_id, rel)
+            source = (
+                f" (copy of {html.escape(str(f['source_path']))})" if f.get("source_path") else ""
+            )
+            shown = _clip_code(code) if code is not None else "(file missing)"
+            parts.append(
+                f"<h3>{html.escape(rel)}{source}</h3>"
+                f'<p class="meta">{html.escape(" · ".join(m for m in meta if m))} · '
+                f"sha256 {html.escape(str(f.get('sha256') or ''))[:16]}…</p>"
+                f"<pre>{html.escape(shown)}</pre>"
+            )
+        for miss in cast("list[JsonDict]", entry.get("not_kept") or []):
+            parts.append(
+                f'<p class="meta">Not kept: {html.escape(str(miss.get("path")))} '
+                f"({html.escape(str(miss.get('reason')))})</p>"
+            )
+    parts.append("</section>")
+    return "\n".join(parts)
 
 
 _PAGE = """<!doctype html>

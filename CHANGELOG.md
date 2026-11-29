@@ -6,6 +6,10 @@ Notable, user-visible changes to MedMCP. Format follows
 
 ## Unreleased
 
+### Added
+
+- Provenance: code the assistant wrote and ran (a Python heredoc, `python -c`, an awk program, a script it wrote) is kept as a file per run in the chat's record, with its hash and approval, and listed in the chat export; a distilled workflow marks such steps as not validated. Before, it was only a string inside the run log, and a script file could change after it ran.
+
 ### Changed
 
 - Tool stacks: all cards are the same size; long descriptions open on click, the tool list from the card's footer.

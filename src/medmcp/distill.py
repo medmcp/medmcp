@@ -21,7 +21,7 @@ from collections.abc import Collection
 from pathlib import Path, PurePosixPath
 from typing import Any, cast
 
-from medmcp import harness, provenance, tasks, workflow
+from medmcp import harness, provenance, riskcheck, tasks, workflow
 from medmcp.pathcheck import looks_like_path
 from medmcp.toolresult import looks_failed, parse_structured_blob
 from medmcp.workflow import Recipe, RecipeStep, StackRequirement, WorkflowInput
@@ -197,11 +197,17 @@ def _manual_step_label(tool: str, arguments: JsonDict) -> str:
     For shell tools the command is included (it's the actual action); other
     built-ins are labelled by tool name alone.
     """
+    # Code the assistant wrote itself is no tool: say so, so it is never taken for one.
+    note = (
+        " (code the assistant wrote; not a validated tool)"
+        if (riskcheck.runs_assistant_code(tool, arguments))
+        else ""
+    )
     if tool in _SHELL_TOOLS:
         command = arguments.get("command")
         if isinstance(command, str) and command.strip():
-            return f"builtin:{tool} `{command.strip()}`"
-    return f"builtin:{tool}"
+            return f"builtin:{tool}{note} `{command.strip()}`"
+    return f"builtin:{tool}{note}"
 
 
 def _derive_container_dir_defaults(inputs: dict[str, WorkflowInput]) -> None:

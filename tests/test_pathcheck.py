@@ -94,11 +94,35 @@ class TestOutputPaths:
         assert finding["severity"] == "info"
         assert finding["status"] == "ok"
 
-    def test_output_with_missing_parent_is_an_error(self, workspace: Path) -> None:
-        """An output under a folder that does not exist is a real problem."""
+    def test_output_in_a_new_subfolder_is_fine(self, workspace: Path) -> None:
+        """The tool creates its output folders: no refusal, no extra mkdir turn."""
+        args = {"output_dir": str(workspace / "derivatives" / "new" / "run-01")}
+        (finding,) = pathcheck.check_tool_call_paths(args, workspace)
+        assert finding["status"] == "parent_missing"
+        assert finding["severity"] == "info"
+        assert "derivatives/new" in finding["note"]
+
+    def test_output_in_a_new_top_level_folder_is_shown(self, workspace: Path) -> None:
+        """A new folder at the top of the workspace looks like a typo: a warning, not a refusal."""
         args = {"output_dir": str(workspace / "nope" / "run-01")}
         (finding,) = pathcheck.check_tool_call_paths(args, workspace)
         assert finding["status"] == "parent_missing"
+        assert finding["severity"] == "warning"
+        assert "top of the workspace" in finding["note"]
+
+    def test_output_under_a_file_is_an_error(self, workspace: Path) -> None:
+        """A folder cannot be made where a file already is: the call would fail."""
+        args = {"output_path": str(workspace / "sub-01" / "t1.nii.gz" / "out.csv")}
+        (finding,) = pathcheck.check_tool_call_paths(args, workspace)
+        assert finding["severity"] == "error"
+
+    def test_new_output_folder_outside_the_workspace_is_still_refused(
+        self, workspace: Path
+    ) -> None:
+        """Creating folders is allowed only inside the workspace."""
+        args = {"output_dir": str(Path(str(workspace) + "-x") / "new" / "run-01")}
+        (finding,) = pathcheck.check_tool_call_paths(args, workspace, containerized=True)
+        assert finding["status"] == "outside_workspace"
         assert finding["severity"] == "error"
 
     def test_existing_output_warns_about_overwrite(self, workspace: Path) -> None:

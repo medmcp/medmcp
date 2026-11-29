@@ -6,6 +6,10 @@ Notable, user-visible changes to MedMCP. Format follows
 
 ## Unreleased
 
+### Fixed
+
+- Path guard: a stack call may write into an output folder that does not exist yet inside the workspace; the tool creates it, and a new folder at the top of the workspace shows on the approval card. Before, the call was refused and the assistant had to make the folder first.
+
 ### Changed
 
 - Tool stacks: all cards are the same size; long descriptions open on click, the tool list from the card's footer.

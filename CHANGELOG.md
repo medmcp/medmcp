@@ -6,6 +6,10 @@ Notable, user-visible changes to MedMCP. Format follows
 
 ## Unreleased
 
+### Fixed
+
+- Path guard: a stack tool's path template or glob (`/data/{id}/seg.nii.gz`, `<id>`, `*`) is checked by its folder, which must exist inside the workspace. Before, a template was refused as a file that does not exist.
+
 ### Changed
 
 - Tool stacks: all cards are the same size; long descriptions open on click, the tool list from the card's footer.

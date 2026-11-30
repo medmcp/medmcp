@@ -7,19 +7,23 @@ such calls and the approval dialog always asks for them. This module makes them
 traceable afterwards: when such a call settles, the exact code is written to
 ``<provenance>/<chat>/scripts/NNN_<tool>.<ext>`` and indexed in
 ``scripts.jsonl`` with its hash, approval decision, outcome and the paths it
-named, labelled "not a validated tool".
+named, labelled "not a validated tool". A call that did not run (rejected,
+refused, turned back by the path guard) keeps nothing.
 
 What is kept, per call:
 
 * inline code: the body of each heredoc, the string after ``-c``/``-e``, an
   ``awk`` program;
 * a script file the command runs (``python analysis.py``, ``Rscript x.R``,
-  ``bash run.sh``): a copy of that file as it is when the call settles;
+  ``bash run.sh``): a copy of that file as it is when the call settles. Only a
+  file with a code extension counts, so a data file handed to an interpreter
+  (``python - data.csv``) is never copied, and a relative path in a command that
+  changes folder (``cd``) is named, not guessed at;
 * a code file written with ``write_file``/``edit``: the file after the write;
 * nothing recognisable: the whole command, as ``.sh``.
 
-Only files inside the workspace and at most :data:`MAX_BYTES` are copied; the
-others are named in the index with the reason. Capture is best-effort and never
+Only regular files inside the workspace and at most :data:`MAX_BYTES` are
+copied; the others are named in the index with the reason. Capture is best-effort and never
 raises: provenance must not break a chat.
 """
 
@@ -29,13 +33,15 @@ import contextlib
 import hashlib
 import json
 import logging
+import os
 import re
 import shlex
+import stat
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
 
-from medmcp import pathcheck, provenance, riskcheck
+from medmcp import harness, pathcheck, provenance, riskcheck
 from medmcp.statefile import read_jsonl
 
 JsonDict = dict[str, Any]
@@ -71,6 +77,11 @@ _INTERPRETERS: dict[str, str] = {
 }
 _CODE_EXTS = (".py", ".r", ".R", ".sh", ".bash", ".js", ".mjs", ".jl", ".pl", ".rb", ".m", ".php")
 # ``<<EOF`` / ``<<-'EOF'`` / ``<< "PY"`` up to its terminator line.
+# Interpreter options that take a value, so the word after them is no script.
+_VALUE_OPTIONS = frozenset({"-W", "-X", "-I", "-r", "--require", "--import"})
+# Commands that change the working folder: a relative script path after one is
+# not resolved, since the folder it was run from is unknown.
+_CHANGES_FOLDER = frozenset({"cd", "pushd", "popd"})
 _HEREDOC = re.compile(
     r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1[^\n]*\n(.*?)\n[ \t]*\2[ \t]*(?:\n|$)", re.S
 )
@@ -148,17 +159,23 @@ def _inline_and_files(command: str) -> tuple[list[tuple[str, str]], list[str]]:
                 if re.fullmatch(r"-\w*c", arg) and ext == ".sh" and j + 1 < len(tokens):
                     inline.append((".sh", tokens[j + 1] + "\n"))
                     break
+                if arg == "-":
+                    break  # the code comes from stdin (a heredoc, kept above)
+                if arg == "-m":
+                    break  # ``-m module`` runs no file of ours
                 if arg.startswith("-"):
-                    j += 1
-                    if arg in {"-m", "-W", "-X"}:
-                        j += 1  # takes a value; ``-m module`` runs no file of ours
-                        break
+                    j += 2 if arg in _VALUE_OPTIONS else 1
                     continue
-                if arg != "-" and (_code_ext(arg) or ext != ".sh"):
+                if _code_ext(arg):
                     files.append(arg)
                 break
         i += 1
     return inline, files
+
+
+def _changes_folder(command: str) -> bool:
+    """Whether *command* changes its working folder before something runs."""
+    return any(tok in _CHANGES_FOLDER for tok in _split(_HEREDOC.sub("\n", command)))
 
 
 def _inside(path: Path, root: Path) -> bool:
@@ -175,20 +192,36 @@ def _resolve(value: str, workspace: Path) -> Path:
 
 
 def _read_copy(value: str, workspace: Path) -> tuple[bytes | None, str]:
-    """The file's bytes, or None with the reason it was not kept."""
+    """The file's bytes, or None with the reason it was not kept.
+
+    Opened without blocking and without following a final symlink, then checked
+    to be a regular file: a named pipe would otherwise hang the read, and with it
+    the chat's relay. The size cap holds while reading, not only before it.
+    """
     path = _resolve(value, workspace)
     if not _inside(path, workspace):
         return None, "outside the workspace"
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
-        size = path.stat().st_size
-    except OSError:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
         return None, "not found when the call settled"
-    if size > MAX_BYTES:
-        return None, f"larger than {MAX_BYTES} bytes"
-    try:
-        return path.read_bytes(), ""
     except OSError as exc:
         return None, f"unreadable ({exc.strerror or exc})"
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None, "not a regular file"
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            data = f.read(MAX_BYTES + 1)
+    except OSError as exc:
+        return None, f"unreadable ({exc.strerror or exc})"
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(data) > MAX_BYTES:
+        return None, f"larger than {MAX_BYTES} bytes"
+    return data, ""
 
 
 def _pieces_for(
@@ -222,29 +255,41 @@ def _pieces_for(
     inline, files = _inline_and_files(command)
     for ext, code in inline:
         pieces.append({"kind": "inline", "ext": ext, "data": code.encode()})
+    moved = _changes_folder(command)
     for value in files:
+        if moved and not Path(value).is_absolute():
+            skipped.append({"path": value, "reason": "working folder unknown (cd)"})
+            continue
         _add_file(value, "script_file")
     if not pieces:
         pieces.append({"kind": "command", "ext": ".sh", "data": (command.rstrip() + "\n").encode()})
     return pieces, skipped
 
 
-def _exit_code(info: JsonDict) -> int | None:
-    raw = info.get("rawOutput")
-    if isinstance(raw, dict):
-        for key in ("exit_code", "exitCode", "returncode", "return_code"):
-            value = cast("JsonDict", raw).get(key)
-            if isinstance(value, int):
-                return value
-    return None
+def _did_not_run(info: JsonDict) -> bool:
+    """Whether the call never ran: rejected, refused, or turned back by the path guard."""
+    decision = info.get("decision")
+    if decision is not None and not str(decision).startswith("allow"):
+        return True
+    return harness.PATHGUARD_MARKER in json.dumps(info.get("rawOutput"), default=str)
 
 
-def _next_number(index: Path) -> int:
-    try:
-        with index.open(encoding="utf-8") as f:
-            return sum(1 for line in f if line.strip()) + 1
-    except OSError:
-        return 1
+def _next_number(index: Path, scripts: Path) -> int:
+    """One past both the index's entries and the highest file number in *scripts*.
+
+    Counting the files too means an entry whose index line was never written
+    cannot have its files reused by the next call.
+    """
+    count = 0
+    with contextlib.suppress(OSError), index.open(encoding="utf-8") as f:
+        count = sum(1 for line in f if line.strip())
+    highest = 0
+    with contextlib.suppress(OSError):
+        for child in scripts.iterdir():
+            prefix = child.name.split("_", 1)[0]
+            if prefix.isdigit():
+                highest = max(highest, int(prefix))
+    return max(count, highest) + 1
 
 
 def capture(
@@ -258,7 +303,8 @@ def capture(
 
     ``info`` is the relay's tool-call state (``toolName``/``title``, ``rawInput``,
     ``status``, ``rawOutput``, ``decision``). Returns ``None`` for a call that runs
-    no assistant-written code, or when anything goes wrong (logged, never raised).
+    no assistant-written code or did not run, or when anything goes wrong (logged,
+    never raised).
     """
     try:
         name = str(info.get("toolName") or info.get("title") or "")
@@ -266,21 +312,22 @@ def capture(
         if server != "builtin":
             return None
         arguments = pathcheck.coerce_arguments(info.get("rawInput"))
-        if not riskcheck.runs_assistant_code(tool, arguments):
+        if not riskcheck.runs_assistant_code(tool, arguments) or _did_not_run(info):
             return None
         pieces, skipped = _pieces_for(tool, arguments, workspace)
         base = provenance.provenance_dir(session_id)
         scripts = base / SCRIPTS_DIR
         scripts.mkdir(parents=True, exist_ok=True)
         index = base / INDEX_FILE
-        number = _next_number(index)
+        number = _next_number(index, scripts)
         safe_tool = re.sub(r"[^A-Za-z0-9_-]+", "_", tool) or "tool"
         files: list[JsonDict] = []
         for k, piece in enumerate(pieces):
             suffix = "" if len(pieces) == 1 else f"_{k + 1}"
             fname = f"{number:03d}_{safe_tool}{suffix}{piece['ext']}"
             data = cast("bytes", piece["data"])
-            (scripts / fname).write_bytes(data)
+            with (scripts / fname).open("xb") as out:  # never over an earlier entry
+                out.write(data)
             entry: JsonDict = {
                 "file": f"{SCRIPTS_DIR}/{fname}",
                 "kind": piece["kind"],
@@ -307,9 +354,6 @@ def capture(
         decision = info.get("decision")
         if decision is not None:
             record["permission_decision"] = str(decision)
-        exit_code = _exit_code(info)
-        if exit_code is not None:
-            record["exit_code"] = exit_code
         if paths:
             record["paths"] = paths
         with index.open("a", encoding="utf-8") as f:

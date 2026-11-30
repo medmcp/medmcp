@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -65,7 +66,7 @@ def test_inline_code_and_awk_programs_are_kept(home: Path) -> None:
 def test_a_script_file_it_runs_is_copied_as_it_was(home: Path) -> None:
     """A script file it runs is copied as it was."""
     (home / "analysis.py").write_text("print('v1')\n")
-    record = _capture(home, _bash("cd /x && python analysis.py --n 3"))
+    record = _capture(home, _bash("python -W ignore analysis.py --n 3"))
     (home / "analysis.py").write_text("print('changed later')\n")
     assert _kept("001_bash.py") == "print('v1')\n"
     assert record is not None and record["files"][0]["source_path"] == "analysis.py"
@@ -108,16 +109,97 @@ def test_tools_and_plain_commands_are_not_kept(home: Path) -> None:
     assert not provenance.provenance_dir(SID).exists()
 
 
-def test_numbers_keep_counting_and_exit_code_is_recorded(home: Path) -> None:
-    """Numbers keep counting and exit code is recorded."""
+def test_numbers_keep_counting(home: Path) -> None:
+    """Each call gets the next number."""
     _capture(home, _bash("python -c 'print(1)'"))
-    _capture(home, _bash("python -c 'raise SystemExit(3)'", rawOutput={"exit_code": 3}), "c2")
+    _capture(home, _bash("python -c 'print(2)'"), "c2")
     entries = scriptcapture.read_index(SID)
     assert [e["files"][0]["file"] for e in entries] == [
         "scripts/001_bash.py",
         "scripts/002_bash.py",
     ]
-    assert entries[1]["exit_code"] == 3
+
+
+def test_a_lost_index_line_never_lets_a_file_be_overwritten(home: Path) -> None:
+    """The number also counts the files, so a call whose index line is gone keeps its file."""
+    _capture(home, _bash("python -c 'print(1)'"))
+    (provenance.provenance_dir(SID) / scriptcapture.INDEX_FILE).unlink()
+    _capture(home, _bash("python -c 'print(2)'"), "c2")
+    assert _kept("001_bash.py") == "print(1)\n"
+    assert _kept("002_bash.py") == "print(2)\n"
+
+
+@pytest.mark.parametrize(
+    "info",
+    [
+        _bash("python3 analysis.py", status="failed", decision="reject_once"),
+        _bash("python3 analysis.py", status="failed", decision="cancelled"),
+        _bash(
+            "python3 analysis.py",
+            status="failed",
+            rawOutput="Path check: … RETRY THIS CALL WITH A CORRECTED PATH.",
+        ),
+    ],
+    ids=["rejected", "cancelled", "path-guard"],
+)
+def test_a_call_that_did_not_run_keeps_nothing(home: Path, info: dict[str, Any]) -> None:
+    """Only code that ran is kept: a refused call is not recorded as run."""
+    (home / "analysis.py").write_text("print(1)\n")
+    assert _capture(home, info) is None
+    assert not provenance.provenance_dir(SID).exists()
+
+
+def test_an_auto_approved_call_is_kept(home: Path) -> None:
+    """A decision that starts with allow (also an auto-approved one) ran."""
+    info = _bash("python -c 'print(1)'", decision="allow_once (auto-approved: …)")
+    assert _capture(home, info) is not None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "python3 -u patients.csv",
+        "python3 - patients.csv <<'EOF'\nimport sys\nEOF",
+        "Rscript patients.csv",
+    ],
+    ids=["option-then-data", "stdin-then-data", "rscript-data"],
+)
+def test_a_data_file_is_never_copied(home: Path, command: str) -> None:
+    """Only a file with a code extension counts as a script; data stays out of provenance."""
+    (home / "patients.csv").write_text("name,dob\nA,1970-01-01\n")
+    record = _capture(home, _bash(command))
+    assert record is not None
+    assert all(f.get("source_path") != "patients.csv" for f in record["files"])
+    kept = (provenance.provenance_dir(SID) / "scripts").iterdir()
+    assert all("1970-01-01" not in p.read_text() for p in kept)
+
+
+def test_a_relative_script_after_cd_is_named_not_guessed(home: Path) -> None:
+    """The folder it ran in is unknown after a cd, so the workspace's file is not taken for it."""
+    (home / "analysis.py").write_text("print('top level')\n")
+    record = _capture(home, _bash("cd sub && python analysis.py"))
+    assert record is not None
+    assert record["not_kept"] == [{"path": "analysis.py", "reason": "working folder unknown (cd)"}]
+    assert record["files"][0]["kind"] == "command"
+
+
+def test_a_named_pipe_is_not_read(home: Path) -> None:
+    """A FIFO would block the read, and the chat's relay with it."""
+    os.mkfifo(home / "pipe.py")
+    record = _capture(home, _bash("python3 pipe.py"))
+    assert record is not None
+    assert record["not_kept"] == [{"path": "pipe.py", "reason": "not a regular file"}]
+
+
+def test_a_script_too_large_is_named_not_copied(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The size cap holds while reading."""
+    monkeypatch.setattr(scriptcapture, "MAX_BYTES", 8)
+    (home / "big.py").write_text("print('more than eight')\n")
+    record = _capture(home, _bash("python3 big.py"))
+    assert record is not None
+    assert record["not_kept"] == [{"path": "big.py", "reason": "larger than 8 bytes"}]
 
 
 def test_capture_never_raises(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:

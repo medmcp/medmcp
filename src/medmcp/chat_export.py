@@ -222,9 +222,7 @@ def _scripts_section(session_id: str) -> str:
         meta = [str(entry.get("ts") or "")[:19].replace("T", " "), str(entry.get("tool") or "")]
         if entry.get("permission_decision"):
             meta.append(f"approval: {entry['permission_decision']}")
-        if entry.get("exit_code") is not None:
-            meta.append(f"exit code {entry['exit_code']}")
-        elif entry.get("status"):
+        if entry.get("status"):
             meta.append(str(entry["status"]))
         for f in cast("list[JsonDict]", entry.get("files") or []):
             rel = str(f.get("file") or "")

@@ -3513,8 +3513,9 @@ def _call_needs_a_look(rule_keys: list[str], path_findings: list[Any]) -> bool:
 
     The chat-long approval covers a tool doing its ordinary work inside the
     workspace. A call that would overwrite an existing file, touch a path outside
-    the workspace, or whose paths could not be resolved is a different decision
-    from the one the person made, so it is put to them again. So is a call that
+    the workspace, make a new folder at the top of the workspace (the shape of a
+    typo), or whose paths could not be resolved is a different decision from the
+    one the person made, so it is put to them again. So is a call that
     starts a background job: each one runs for hours with its own arguments. And
     so is every call of a tool its stack declares destructive — checked on each
     call against the declaration as it stands then, so a grant made while the
@@ -3526,6 +3527,8 @@ def _call_needs_a_look(rule_keys: list[str], path_findings: list[Any]) -> bool:
         if finding.get("severity") == "error":
             return True
         if finding.get("status") in {"will_overwrite", "outside_workspace"}:
+            return True
+        if finding.get("status") == "parent_missing" and finding.get("severity") == "warning":
             return True
     return False
 

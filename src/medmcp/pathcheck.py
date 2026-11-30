@@ -18,8 +18,9 @@ filename wrong, or to invent one subject id in an otherwise correct tree.
 half the arguments a tool takes. An ``output_dir`` is *supposed* not to exist yet.
 Flagging those would put a warning on essentially every call, and a warning that
 fires every time is one users learn to ignore — worse than no check at all. So
-each path is first classified as an input (must already exist), an output (its
-parent must exist; an existing target means an overwrite), or, when the name does
+each path is first classified as an input (must already exist), an output (the
+tool creates missing folders inside the workspace; an existing target means an
+overwrite), or, when the name does
 not clearly say, neither — reported without a warning rather than guessed at.
 
 The classification is deliberately conservative: a name is only called an input or
@@ -262,6 +263,15 @@ def _nearest_existing_dir(path: Path, workspace: Path) -> Path | None:
     return None
 
 
+def _first_missing(path: Path, existing: Path) -> Path | None:
+    """The first folder below *existing* on the way to *path*, or ``None``."""
+    try:
+        rel = path.relative_to(existing)
+    except ValueError:
+        return None
+    return existing / rel.parts[0] if rel.parts else None
+
+
 def _sample_entries(directory: Path, like: Path) -> tuple[list[str], int]:
     """Return up to :data:`_MAX_ENTRIES` names from *directory*, and how many it holds.
 
@@ -434,10 +444,42 @@ def _check_one(
     if role == "output":
         parent = resolved.parent
         if not _safe_exists(parent):
+            # The tool creates its output folder; refusing the call only cost an
+            # extra turn (the model made the folder itself and asked again). Still
+            # inside the workspace, which was checked above. A folder that would be
+            # new at the top of the workspace is the shape of a typo, so it is
+            # shown on the card; deeper new folders are ordinary.
+            found = _nearest_existing_dir(resolved, workspace)
+            first_new = _first_missing(resolved, found) if found is not None else None
+            if found is None or first_new is None:
+                return finding(
+                    "parent_missing",
+                    "warning",
+                    f"the containing folder {parent.name or parent} does not exist",
+                    show_siblings=True,
+                )
+            rel = first_new.relative_to(workspace)
+            if _safe_exists(first_new):
+                # Something that is not a folder sits where a folder must be made.
+                return finding(
+                    "parent_missing",
+                    "error",
+                    f"{rel} is a file, so the folder cannot be created",
+                    show_siblings=True,
+                )
+            if found == workspace:
+                return finding(
+                    "parent_missing",
+                    "warning",
+                    f"creates a new folder {rel} at the top of the workspace",
+                    show_siblings=True,
+                )
+            return finding("parent_missing", "info", f"will be created, with the folder {rel}")
+        if not _safe_is_dir(parent):
             return finding(
                 "parent_missing",
                 "error",
-                f"the containing folder {parent.name or parent} does not exist",
+                f"{parent.name} is a file, not a folder",
                 show_siblings=True,
             )
         if exists:

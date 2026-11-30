@@ -157,6 +157,12 @@ class TestFailOpen:
         inv = _invocation(workspace, {"segmentation_template": template})
         assert pathguard.decide(inv)["decision"] == "deny"
 
+    def test_output_in_a_new_folder_is_allowed(self, workspace: Path) -> None:
+        """The stack creates its output folder, so the call is not refused."""
+        (workspace / "results").mkdir()
+        inv = _invocation(workspace, {"output_dir": str(workspace / "results" / "a" / "b")})
+        assert pathguard.decide(inv)["decision"] == "allow"
+
     def test_unwritable_ledger_still_denies(
         self, workspace: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

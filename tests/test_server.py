@@ -3053,6 +3053,27 @@ class TestStackToolGrantForTheChat:
         assert len(dialogs) == 2
         assert server._STACK_TOOL_CHAT_OPTION not in {o["optionId"] for o in dialogs[1]["options"]}
 
+    async def test_a_new_top_level_output_folder_asks_again(
+        self, responses: list[tuple[int, object]], tmp_path: Path
+    ) -> None:
+        """A new folder deep in the workspace is covered; one at its top (a typo?) is shown."""
+        conn, _ = _connection()
+        scan = tmp_path / "study" / "scan.nii.gz"
+        scan.write_bytes(b"")
+
+        def req(n: int, output_dir: Path) -> dict[str, object]:
+            return self._request(
+                n, "medmcp-neuro_skull_strip", input_path=str(scan), output_dir=str(output_dir)
+            )
+
+        await self._answer(conn, req(1, tmp_path / "study"), server._STACK_TOOL_CHAT_OPTION)
+        await conn._handle_permission(req(2, tmp_path / "study" / "new" / "run-01"))
+        assert len(self._dialogs(conn)) == 1
+        await self._answer(conn, req(3, tmp_path / "stduy" / "run-01"), "allow_once")
+        dialogs = self._dialogs(conn)
+        assert len(dialogs) == 2
+        assert server._STACK_TOOL_CHAT_OPTION not in {o["optionId"] for o in dialogs[1]["options"]}
+
     async def test_a_path_outside_the_workspace_is_never_covered(
         self, responses: list[tuple[int, object]], tmp_path: Path
     ) -> None:

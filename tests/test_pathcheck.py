@@ -401,6 +401,20 @@ class TestPathPatterns:
         (finding,) = pathcheck.check_tool_call_paths(args, cases, containerized=True)
         assert finding["status"] == "ok"
 
+    def test_a_recursive_glob_is_not_walked(
+        self, cases: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``**`` is checked by its folder only; counting would walk the whole tree."""
+
+        def _walk(*_: object) -> tuple[int, bool]:
+            raise AssertionError("a ** pattern must not be counted")
+
+        monkeypatch.setattr(pathcheck, "_count_matches", _walk)
+        args = {"segmentation_paths": [str(cases / "study" / "**" / "none.nii.gz")]}
+        (finding,) = pathcheck.check_tool_call_paths(args, cases, containerized=True)
+        assert finding["status"] == "ok"
+        assert finding["note"] == "a pattern; its folder exists"
+
     def test_pattern_split(self) -> None:
         """The fixed folder ends before the first part that varies."""
         assert pathcheck.pattern_split("/data/{id}/seg.nii.gz") == ("/data", "{id}/seg.nii.gz")

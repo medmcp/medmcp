@@ -295,6 +295,11 @@ def _check_pattern(param: str, value: str, workspace: Path, containerized: bool)
     finding["value"] = value
     finding["role"] = classify_role(param)
     if finding["status"] == "ok":
+        if "**" in rest:
+            # A recursive glob that matches nothing walks the whole tree before it
+            # says so; the folder is all this check can afford to look at.
+            finding["note"] = "a pattern; its folder exists"
+            return finding
         folder = _resolve(folder_value, workspace)
         try:
             n, capped = _count_matches(folder, rest)

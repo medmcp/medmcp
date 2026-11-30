@@ -11,6 +11,8 @@ session into ``.vibe/provenance/<session_id>/``:
   the ``medmcp.audit`` logger writes to stderr (the stderr trail is unchanged).
 - ``report.md``      — a documentation-grade Markdown rendering, generated on
   demand from the manifest + run log.
+- ``scripts/`` + ``scripts.jsonl`` — the code the assistant wrote and ran, one
+  file per piece, with its hash and approval (see :mod:`medmcp.scriptcapture`).
 
 This module is deliberately free of any UI/vibe-acp dependency so it can
 also be driven from the CLI (:mod:`medmcp.provcli`). Callers pass in the data

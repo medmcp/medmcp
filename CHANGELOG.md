@@ -6,20 +6,23 @@ Notable, user-visible changes to MedMCP. Format follows
 
 ## Unreleased
 
+## 0.9.1 — 2026-11-30
+
 ### Added
 
-- Approvals: "Allow everything in this chat", off unless enabled in Settings › Advanced (with consent), runs a chat's later stack calls, new files and plain read or `mkdir` shell commands without asking; everything else still asks.
+- Approvals: "Allow everything in this chat" (off unless enabled in Settings › Advanced): a chat's later stack calls, new files and plain read or `mkdir` shell commands run without asking.
+- Provenance: code the assistant wrote and ran is kept as files in the chat's record and listed in the chat export.
 
 ### Changed
 
-- Prompt: after starting a background task the assistant says it is running and ends its reply, and it never waits with `sleep` or polls with `ls`. Before, it sometimes polled a running task in a loop.
-- Tool stacks: all cards are the same size; long descriptions open on click, the tool list from the card's footer.
+- Prompt: after starting a background task the assistant ends its reply instead of polling it.
+- Tool stacks: all cards are the same size.
 
 ### Fixed
 
-- Path guard: a stack tool's path template or glob (`/data/{id}/seg.nii.gz`, `<id>`, `*`) is checked by its folder, which must exist inside the workspace. Before, a template was refused as a file that does not exist.
-- Path guard: a stack call may write into an output folder that does not exist yet inside the workspace; the tool creates it, and a new folder at the top of the workspace shows on the approval card. Before, the call was refused and the assistant had to make the folder first.
-- Workflows: a selection whose sequence names contain a hyphen (`T1-MPRAGE`, `T2-FLAIR`) rolls out; before, its roles were refused as malformed.
+- Path guard: a path template or glob (`{id}`, `<id>`, `*`) is checked by its folder instead of refused.
+- Path guard: a stack call may write into a new output folder inside the workspace.
+- Workflows: selections with hyphenated sequence names (`T1-MPRAGE`) roll out.
 
 ## 0.9.0 — 2026-11-24
 

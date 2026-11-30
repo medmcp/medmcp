@@ -2122,6 +2122,56 @@ async def _apply_cloud_change(was_active: bool) -> bool:
     return True
 
 
+class ChatAutoApprovePayload(BaseModel):
+    """Request body for switching "Allow everything in this chat" on or off."""
+
+    enabled: bool
+
+
+def _chat_auto_approve_state() -> JsonDict:
+    state = settings.load_chat_auto_approve()
+    return {
+        "enabled": _chat_auto_approve_enabled(),
+        "acknowledged": bool(state["acknowledged_at"]),
+        "available": _chat_auto_approve_allowed(),
+    }
+
+
+@app.get("/api/chat-auto-approve")
+async def get_chat_auto_approve() -> JsonDict:
+    """Whether approval dialogs offer "Allow everything in this chat"."""
+    return await asyncio.to_thread(_chat_auto_approve_state)
+
+
+@app.post("/api/chat-auto-approve/acknowledge")
+async def post_chat_auto_approve_acknowledge() -> JsonDict:
+    """Record that the operator accepted that steps may run without a dialog."""
+    if not _chat_auto_approve_allowed():
+        raise HTTPException(status_code=400, detail=f"forbidden by {CHAT_AUTO_APPROVE_ENV_VAR}=0")
+    state = await asyncio.to_thread(settings.acknowledge_chat_auto_approve)
+    _audit.info("allow everything in this chat acknowledged at %s", state["acknowledged_at"])
+    return {"ok": True}
+
+
+@app.put("/api/chat-auto-approve")
+async def put_chat_auto_approve(payload: ChatAutoApprovePayload) -> JsonDict:
+    """Switch the option on (needs the acknowledgement) or off (ends it in every chat)."""
+    if payload.enabled and not _chat_auto_approve_allowed():
+        raise HTTPException(status_code=400, detail=f"forbidden by {CHAT_AUTO_APPROVE_ENV_VAR}=0")
+    try:
+        await asyncio.to_thread(settings.set_chat_auto_approve_enabled, payload.enabled)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    _audit.info(
+        "allow everything in this chat %s in settings", "enabled" if payload.enabled else "disabled"
+    )
+    if not payload.enabled:
+        for conn in list(_connections):
+            with contextlib.suppress(Exception):
+                await conn._set_auto_approve(False)  # pyright: ignore[reportPrivateUsage]
+    return await asyncio.to_thread(_chat_auto_approve_state)
+
+
 @app.get("/api/cloud-model")
 async def get_cloud_model() -> JsonDict:
     """Return the cloud-model state: toggle, acknowledgement, configuration, presets."""
@@ -3293,6 +3343,20 @@ _STACK_TOOL_CHAT_OPTION = "medmcp_allow_tool_for_chat"
 # Kill switch: ``MEDMCP_STACK_TOOL_APPROVAL=0`` restores strict per-call approval.
 STACK_TOOL_APPROVAL_ENV_VAR = "MEDMCP_STACK_TOOL_APPROVAL"
 
+# "Allow everything in this chat": once chosen in an approval dialog, the core
+# answers this chat's later approval requests with ``allow_once`` itself. Like
+# the chat-long stack-tool option it is MedMCP's own: never a vibe rule, never
+# written to config.toml, gone when the chat closes or reconnects. It is offered
+# only while Settings > Advanced has it switched on, which takes a consent dialog
+# (``settings.chat_auto_approve_enabled``: toggle and acknowledgement). It covers
+# only what :func:`_auto_approve_covers` allows: a call that needs a look, one
+# that changes or deletes an existing file, uses the network or runs
+# assistant-written code, an external server's tool and ``cancel_task`` still
+# ask. The path guard still refuses what it refuses.
+# ``MEDMCP_CHAT_AUTO_APPROVE=0`` forbids it outright, whatever the setting says.
+_CHAT_AUTO_APPROVE_OPTION = "medmcp_allow_all_for_chat"
+CHAT_AUTO_APPROVE_ENV_VAR = "MEDMCP_CHAT_AUTO_APPROVE"
+
 # Kill switch: ``MEDMCP_READ_ONLY_APPROVAL=0`` restores strict per-call approval.
 READ_ONLY_APPROVAL_ENV_VAR = "MEDMCP_READ_ONLY_APPROVAL"
 # Code the assistant wrote itself (a Python heredoc, ``Rscript``, a ``.py`` it
@@ -3329,6 +3393,10 @@ _READ_ONLY_SESSION_PATTERNS = frozenset(
         "sha256sum",
     )
 )
+_READ_ONLY_COMMANDS = frozenset(p.removesuffix(" *") for p in _READ_ONLY_SESSION_PATTERNS)
+# The shell commands "Allow everything in this chat" may answer: the read-only
+# ones, and a few that only make folders or print. Anything else asks.
+_AUTO_APPROVE_SHELL_COMMANDS = _READ_ONLY_COMMANDS | {"mkdir", "echo", "printf"}
 
 
 def _read_only_approval_enabled() -> bool:
@@ -3342,6 +3410,99 @@ def _assistant_code_denied() -> bool:
     return os.environ.get(ASSISTANT_CODE_ENV_VAR, "").strip().lower() in {"deny", "off", "0", "no"}
 
 
+# Risk labels that keep a call out of "Allow everything in this chat".
+_AUTO_APPROVE_NEVER_KEYS = frozenset(
+    {"assistant_code", "file_delete", "system_config", "hidden_code", "data_exfil", "network"}
+)
+
+
+def _chat_auto_approve_allowed() -> bool:
+    """Whether this deployment permits it at all (``MEDMCP_CHAT_AUTO_APPROVE=0`` forbids)."""
+    value = os.environ.get(CHAT_AUTO_APPROVE_ENV_VAR, "").strip().lower()
+    return value not in {"0", "false", "no", "off"}
+
+
+def _chat_auto_approve_enabled() -> bool:
+    """Whether approval dialogs offer "Allow everything in this chat" (default off)."""
+    return _chat_auto_approve_allowed() and settings.chat_auto_approve_enabled()
+
+
+def _auto_approve_covers(
+    tool: str,
+    arguments: JsonDict,
+    rule_keys: list[str],
+    path_findings: list[Any],
+    *,
+    stack_tool: bool,
+    external: bool,
+    task_tool: str | None,
+) -> bool:
+    """Whether "Allow everything in this chat" may answer this call without a dialog.
+
+    An allow-list, so a call the core does not recognise asks. Covered are:
+
+    * an installed stack's tool (*stack_tool*), unless the call needs a look (a
+      destructive tool, a background job, an overwrite, a path outside the
+      workspace or one that does not resolve) or its stack has network access;
+    * ``bash`` running only plain commands from :data:`_AUTO_APPROVE_SHELL_COMMANDS`
+      inside the workspace, parsed rather than pattern-matched
+      (:func:`_is_plain_command`);
+    * ``write_file`` of a new file that is not code, inside the workspace once
+      symlinks are followed.
+
+    Everything else asks: ``edit``, ``web_fetch``, the shell's background
+    processes, an external server's tool, the core's task tools, and any tool
+    whose name could not be told.
+    """
+    if _call_needs_a_look(rule_keys, path_findings):
+        return False
+    if _AUTO_APPROVE_NEVER_KEYS & set(rule_keys) or external:
+        return False
+    if stack_tool:
+        return True
+    if tool == "bash":
+        command = arguments.get("command")
+        return isinstance(command, str) and _is_plain_command(
+            command, WORKSPACE_ROOT, _AUTO_APPROVE_SHELL_COMMANDS
+        )
+    if tool == "write_file":
+        return _is_new_file_in_workspace(arguments.get("path"))
+    return False
+
+
+def _is_new_file_in_workspace(value: object) -> bool:
+    """Whether *value* names a file that does not exist yet, inside the workspace.
+
+    Resolved with symlinks followed, so a link inside the workspace that points
+    outside it does not count as inside.
+    """
+    if not isinstance(value, str) or not value.strip():
+        return False
+    path = Path(value)
+    if not path.is_absolute():
+        path = WORKSPACE_ROOT / path
+    try:
+        resolved = path.resolve()
+        return resolved.is_relative_to(WORKSPACE_ROOT.resolve()) and not resolved.exists()
+    except (OSError, RuntimeError):
+        return False
+
+
+_AUDIT_ARGUMENTS_LIMIT = 300
+
+
+def _clip_arguments(raw_input: object) -> str:
+    """A call's arguments for an audit line, as JSON, clipped.
+
+    No person saw an auto-approved call's arguments, so the audit trail carries them.
+    """
+    try:
+        text = json.dumps(pathcheck.coerce_arguments(raw_input), ensure_ascii=False)
+    except (TypeError, ValueError):
+        text = str(raw_input)
+    return _clip_output(text, _AUDIT_ARGUMENTS_LIMIT)
+
+
 def _stack_tool_approval_enabled() -> bool:
     """Whether a stack tool may be approved for the rest of a chat (default on)."""
     value = os.environ.get(STACK_TOOL_APPROVAL_ENV_VAR, "").strip().lower()
@@ -3353,8 +3514,9 @@ def _call_needs_a_look(rule_keys: list[str], path_findings: list[Any]) -> bool:
 
     The chat-long approval covers a tool doing its ordinary work inside the
     workspace. A call that would overwrite an existing file, touch a path outside
-    the workspace, or whose paths could not be resolved is a different decision
-    from the one the person made, so it is put to them again. So is a call that
+    the workspace, make a new folder at the top of the workspace (the shape of a
+    typo), or whose paths could not be resolved is a different decision from the
+    one the person made, so it is put to them again. So is a call that
     starts a background job: each one runs for hours with its own arguments. And
     so is every call of a tool its stack declares destructive — checked on each
     call against the declaration as it stands then, so a grant made while the
@@ -3366,6 +3528,8 @@ def _call_needs_a_look(rule_keys: list[str], path_findings: list[Any]) -> bool:
         if finding.get("severity") == "error":
             return True
         if finding.get("status") in {"will_overwrite", "outside_workspace"}:
+            return True
+        if finding.get("status") == "parent_missing" and finding.get("severity") == "warning":
             return True
     return False
 
@@ -3438,11 +3602,39 @@ _PLAIN_COMMAND_NODES = frozenset(
 def _is_read_only_command(command: str, workspace: Path) -> bool:
     """Whether *command* only reads files inside *workspace*.
 
-    Every simple command in it (across pipes, ``;``, ``&&`` and ``||``) must be one
-    of :data:`_READ_ONLY_SESSION_PATTERNS`, every redirect harmless (see
-    :func:`_redirects_are_harmless`), and every absolute path argument inside the
-    workspace; ``..``, ``~`` and anything but plain words disqualify it. Parsed with
-    the same bash grammar vibe uses; a command that does not parse is not read-only.
+    Every simple command in it must be one of :data:`_READ_ONLY_SESSION_PATTERNS`;
+    see :func:`_is_plain_command` for the rest.
+    """
+    return _is_plain_command(command, workspace, _READ_ONLY_COMMANDS)
+
+
+def _path_candidates(word: str) -> list[str]:
+    """The absolute paths an argument word may name: itself, or inside a flag.
+
+    ``/etc/x`` names itself; ``--file=/etc/x`` and ``-f/etc/x`` carry one after
+    the ``=`` or from the first ``/``.
+    """
+    if word.startswith("/"):
+        return [word]
+    if word.startswith("-"):
+        if "=" in word:
+            value = word.split("=", 1)[1]
+            return [value] if value.startswith("/") else []
+        if "/" in word:
+            return [word[word.index("/") :]]
+    return []
+
+
+def _is_plain_command(command: str, workspace: Path, allowed: frozenset[str]) -> bool:
+    """Whether *command* is plain shell made only of *allowed* commands, inside *workspace*.
+
+    Every simple command in it (across pipes, ``;``, ``&&`` and ``||``) must be
+    named, as a bare word, by one of *allowed*; every redirect harmless (see
+    :func:`_redirects_are_harmless`); and every absolute path argument, also one
+    inside a flag (``--file=/x``), inside the workspace. ``..``, ``~`` and anything
+    but plain words disqualify it. Parsed with the same bash grammar vibe uses, so
+    quoting (``r''m``), a directory in front of the name (``/bin/rm``), expansions
+    and substitutions never match a name; a command that does not parse is not plain.
     """
     if not command.strip() or not _redirects_are_harmless(command):
         return False
@@ -3454,7 +3646,6 @@ def _is_read_only_command(command: str, workspace: Path) -> bool:
         return False
     if root.has_error:
         return False
-    allowed = {p.removesuffix(" *") for p in _READ_ONLY_SESSION_PATTERNS}
     root_dir = workspace.resolve()
 
     def ok(node: Node) -> bool:
@@ -3471,9 +3662,12 @@ def _is_read_only_command(command: str, workspace: Path) -> bool:
                     continue
                 # Quotes only group; '/etc/"passwd"' is the path /etc/passwd.
                 word = (arg.text or b"").decode("utf-8").replace('"', "").replace("'", "")
-                if word.startswith("~") or ".." in word.split("/"):
+                if word.startswith("~") or "=~" in word or "../" in word or word.endswith(".."):
                     return False
-                if word.startswith("/") and not Path(word).resolve().is_relative_to(root_dir):
+                if any(
+                    not Path(path).resolve().is_relative_to(root_dir)
+                    for path in _path_candidates(word)
+                ):
                     return False
         return all(ok(child) for child in node.children)
 
@@ -3648,6 +3842,8 @@ class _ChatConnection:
         self._read_only_granted = False
         # Stack tools the person approved for the rest of this chat, as (stack, tool).
         self._granted_stack_tools: set[tuple[str, str]] = set()
+        # "Allow everything in this chat": when and by whom it was turned on, or None.
+        self._auto_approve: JsonDict | None = None
         self._prompt_task: asyncio.Task[None] | None = None
         # The session/prompt RPC of the current turn. It outlives a cancelled
         # prompt task: vibe-acp ends the turn only after it handles session/cancel,
@@ -3703,6 +3899,10 @@ class _ChatConnection:
                     if fut is not None and not fut.done():
                         option_id = data.get("optionId")
                         fut.set_result(option_id if isinstance(option_id, str) else None)
+            elif kind == "auto_approve":
+                # The browser may only turn it off; on is chosen in a dialog.
+                if data.get("enabled") is False:
+                    await self._set_auto_approve(False)
             elif kind == "cancel":
                 await self._stop_idle_pump()
                 await self._cancel_prompt()
@@ -4631,6 +4831,36 @@ class _ChatConnection:
         if _jobs is not None and _jobs.declares(stack, tool):
             rule_keys = _merge_keys(rule_keys, ["background_job"])
 
+        offered_ids = {o.get("optionId") for o in options}
+        gate_on = _chat_auto_approve_enabled()
+        if not gate_on and self._auto_approve is not None:
+            # Switched off in Settings since this chat turned it on.
+            await self._set_auto_approve(False)
+        auto_ok = (
+            gate_on
+            and "allow_once" in offered_ids
+            and _auto_approve_covers(
+                str(tool_call.get("toolName") or title),
+                pathcheck.coerce_arguments(tool_call.get("rawInput")),
+                rule_keys,
+                path_findings,
+                stack_tool=stack_tool,
+                external=external,
+                task_tool=task_tool,
+            )
+        )
+        # "Allow everything in this chat" is on and covers this call: no dialog.
+        if auto_ok and self._auto_approve is not None:
+            _audit.info(
+                "auto-approved (allow everything in this chat, on since %s by %s): %s %s",
+                self._auto_approve["since"],
+                self._auto_approve["by"],
+                title,
+                _clip_arguments(tool_call.get("rawInput")),
+            )
+            await self._resolve_permission(req_id_raw, title, cached, "allow_once", auto=True)
+            return
+
         # A stack tool can be approved once for the rest of the chat. Calls it then
         # covers are answered here; anything that needs a look (a destructive tool
         # always does) is still shown, and is shown without the chat-long option.
@@ -4656,6 +4886,16 @@ class _ChatConnection:
                         "kind": "allow_always",
                     },
                 ]
+
+        if auto_ok:
+            options = [
+                *options,
+                {
+                    "optionId": _CHAT_AUTO_APPROVE_OPTION,
+                    "name": "Allow everything in this chat",
+                    "kind": "allow_always",
+                },
+            ]
 
         _audit.info("permission requested: %s", title)
         loop = asyncio.get_running_loop()
@@ -4715,7 +4955,43 @@ class _ChatConnection:
             self._granted_stack_tools.add((stack, tool))
             _audit.info("stack tool approved for the rest of this chat: %s/%s", stack, tool)
             option_id = "allow_once"
+        if option_id == _CHAT_AUTO_APPROVE_OPTION:
+            # MedMCP's own option: vibe gets allow_once for this call only. The
+            # setting is read again: it may have been switched off meanwhile.
+            if _chat_auto_approve_enabled():
+                await self._set_auto_approve(True)
+            option_id = "allow_once"
         await self._resolve_permission(req_id_raw, title, cached, option_id)
+
+    async def _set_auto_approve(self, enabled: bool) -> None:
+        """Turn "Allow everything in this chat" on or off; audit it and tell the browser."""
+        client = getattr(self.ws, "client", None)
+        by = f"browser {client.host}" if client is not None else "browser"
+        if enabled:
+            self._auto_approve = {"since": provenance._utc_now_iso(), "by": by}  # pyright: ignore[reportPrivateUsage]
+            event = f"auto_approve_on (by {by})"
+        else:
+            if self._auto_approve is None:
+                return
+            self._auto_approve = None
+            event = f"auto_approve_off (by {by})"
+        _audit.info("allow everything in this chat: %s (chat %s)", event, self.canonical_id)
+
+        def _mirror() -> None:
+            if settings.load_provenance_enabled():
+                provenance.log_permission(
+                    self.canonical_id, title="allow everything in this chat", decision=event
+                )
+
+        with contextlib.suppress(Exception):
+            await asyncio.to_thread(_mirror)
+        await self._send(
+            {
+                "type": "auto_approve",
+                "enabled": enabled,
+                "since": (self._auto_approve or {}).get("since"),
+            }
+        )
 
     def _grant_stack_call(self, tool_call: JsonDict) -> None:
         """Let the broker run the stack call just approved, once, as approved."""
@@ -4764,9 +5040,18 @@ class _ChatConnection:
             )
 
     async def _resolve_permission(
-        self, req_id: int, title: object, cached: JsonDict, option_id: str | None
+        self,
+        req_id: int,
+        title: object,
+        cached: JsonDict,
+        option_id: str | None,
+        *,
+        auto: bool = False,
     ) -> None:
-        """Audit, mirror to provenance, and answer one permission request."""
+        """Audit, mirror to provenance, and answer one permission request.
+
+        *auto*: answered by "Allow everything in this chat", recorded as such.
+        """
         if option_id is None:
             _audit.warning("permission cancelled/timed out: %s", title)
             decision = "cancelled"
@@ -4774,6 +5059,11 @@ class _ChatConnection:
         else:
             _audit.info("permission decision: %s -> %s", title, option_id)
             decision = option_id
+            if auto and self._auto_approve is not None:
+                decision = (
+                    f"{option_id} (auto-approved: allow everything in this chat, on since "
+                    f"{self._auto_approve['since']} by {self._auto_approve['by']})"
+                )
             outcome = {"outcome": "selected", "optionId": option_id}
             if option_id.startswith("allow"):
                 self._grant_stack_call(cached)

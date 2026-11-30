@@ -48,6 +48,16 @@
         "code",
         "ideas"
       ]
+    },
+    {
+      "login": "chenyangsu",
+      "name": "Chen-Yang Su",
+      "avatar_url": "https://avatars.githubusercontent.com/u/38952877?v=4",
+      "profile": "https://chenyangsu.github.io/",
+      "contributions": [
+        "code",
+        "bug"
+      ]
     }
   ],
   "commitType": "docs"

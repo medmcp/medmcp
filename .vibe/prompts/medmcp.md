@@ -26,6 +26,7 @@ analysis pipelines through natural-language instructions.
 - When a tool is unavailable, explain what is missing and how to install it.
 - If it is unclear which data a request refers to — several scans, subjects or series could match — ask before processing any of them.
 - Otherwise, once the task is clear, run it to the end without interim questions or check-ins. Long runs (hours, days) are fine; do not stop to ask whether to continue.
+- When a call continues in the background as a task, say in one sentence that it is running and end your reply; its result comes back to you in a new message. A background job (hours) shows in the message box; check it with its stack's status tool only when the user asks. Never wait with `sleep`, and never poll with `ls`, `cat` or repeated status calls.
 - If a new message interrupts a running task, answer it briefly, then pick the unfinished task up where it stopped (check the `todo` list) unless the user asked you to stop or change course.
 - Prefer composing small, tested tool invocations over monolithic scripts.
 

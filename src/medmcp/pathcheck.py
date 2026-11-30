@@ -18,8 +18,9 @@ filename wrong, or to invent one subject id in an otherwise correct tree.
 half the arguments a tool takes. An ``output_dir`` is *supposed* not to exist yet.
 Flagging those would put a warning on essentially every call, and a warning that
 fires every time is one users learn to ignore — worse than no check at all. So
-each path is first classified as an input (must already exist), an output (its
-parent must exist; an existing target means an overwrite), or, when the name does
+each path is first classified as an input (must already exist), an output (the
+tool creates missing folders inside the workspace; an existing target means an
+overwrite), or, when the name does
 not clearly say, neither — reported without a warning rather than guessed at.
 
 The classification is deliberately conservative: a name is only called an input or
@@ -90,6 +91,16 @@ _TOKEN_RE = re.compile(r"[A-Z]+(?![a-z])|[A-Z][a-z]+|[a-z]+|\d+")
 # unreadable dialog (or a large frame). Tool calls carry a handful of paths.
 _MAX_FINDINGS = 24
 
+# A path *pattern* rather than a path: a stack tool that measures many files takes
+# a template (``/data/{id}/seg.nii.gz``, ``/data/<id>/seg.nii.gz``) or a glob
+# (``/data/*/seg.nii.gz``). Such a value names no single file, so it is checked by
+# its fixed part -- the folders before the first placeholder or wildcard -- which
+# must exist like any input folder, and must lie inside the workspace.
+_PLACEHOLDER_RE = re.compile(r"\{[A-Za-z_][A-Za-z0-9_]*\}|<[A-Za-z_][A-Za-z0-9_]*>")
+_GLOB_CHARS = frozenset("*?[")
+# Matches counted at most this far, so a broad pattern costs a bounded scan.
+_MAX_PATTERN_MATCHES = 2000
+
 # How many sibling names to show, and how many directory entries to look at to
 # find them. The scan bound keeps a directory holding tens of thousands of files
 # from turning one approval dialog into a long walk.
@@ -111,6 +122,42 @@ def looks_like_path(value: str) -> bool:
     if not value or any(c.isspace() for c in value):
         return False
     return "/" in value or bool(_EXT_RE.search(value))
+
+
+def is_pattern(value: str) -> bool:
+    """Whether *value* is a path template or glob rather than one path."""
+    return bool(_PLACEHOLDER_RE.search(value)) or any(c in _GLOB_CHARS for c in value)
+
+
+def pattern_split(value: str) -> tuple[str, str]:
+    """Split a path pattern into its fixed folder and the varying rest.
+
+    ``/data/{id}/seg.nii.gz`` -> (``/data``, ``{id}/seg.nii.gz``); a pattern whose
+    first part already varies has the fixed folder ``""`` (relative) or ``/``.
+    """
+    parts = Path(value).parts
+    fixed: list[str] = []
+    for i, part in enumerate(parts):
+        if is_pattern(part):
+            rest = "/".join(parts[i:])
+            break
+        fixed.append(part)
+    else:  # no varying part: not a pattern after all
+        return value, ""
+    if not fixed:
+        return "", rest
+    return str(Path(*fixed)), rest
+
+
+def _count_matches(folder: Path, rest: str) -> tuple[int, bool]:
+    """How many paths under *folder* match *rest* (placeholders as ``*``), and if capped."""
+    glob = _PLACEHOLDER_RE.sub("*", rest)
+    n = 0
+    for _ in folder.glob(glob):
+        n += 1
+        if n >= _MAX_PATTERN_MATCHES:
+            return n, True
+    return n, False
 
 
 def classify_role(param: str) -> PathRole:
@@ -216,6 +263,15 @@ def _nearest_existing_dir(path: Path, workspace: Path) -> Path | None:
     return None
 
 
+def _first_missing(path: Path, existing: Path) -> Path | None:
+    """The first folder below *existing* on the way to *path*, or ``None``."""
+    try:
+        rel = path.relative_to(existing)
+    except ValueError:
+        return None
+    return existing / rel.parts[0] if rel.parts else None
+
+
 def _sample_entries(directory: Path, like: Path) -> tuple[list[str], int]:
     """Return up to :data:`_MAX_ENTRIES` names from *directory*, and how many it holds.
 
@@ -241,9 +297,48 @@ def _sample_entries(directory: Path, like: Path) -> tuple[list[str], int]:
     return names[:_MAX_ENTRIES], len(names)
 
 
-def _check_one(param: str, value: str, workspace: Path, containerized: bool) -> PathFinding:
+def _check_pattern(param: str, value: str, workspace: Path, containerized: bool) -> PathFinding:
+    """Check a path template or glob by its fixed folder (see :func:`is_pattern`)."""
+    fixed, rest = pattern_split(value)
+    folder_value = fixed or "."
+    finding = _check_one(param, folder_value, workspace, containerized, _pattern=True)
+    finding["value"] = value
+    finding["role"] = classify_role(param)
+    if finding["status"] == "ok":
+        if "**" in rest:
+            # A recursive glob that matches nothing walks the whole tree before it
+            # says so; the folder is all this check can afford to look at.
+            finding["note"] = "a pattern; its folder exists"
+            return finding
+        folder = _resolve(folder_value, workspace)
+        try:
+            n, capped = _count_matches(folder, rest)
+        except (OSError, ValueError, NotImplementedError):
+            finding["note"] = "a pattern; its folder exists"
+            return finding
+        if n == 0:
+            # Never an error: a template may name files the tool itself creates,
+            # and the tool reports what it did not find. It is still worth a look.
+            finding["status"] = "missing"
+            finding["severity"] = "info" if finding["role"] != "input" else "warning"
+            finding["note"] = f"a pattern; nothing in {folder_value} matches it yet"
+        else:
+            finding["note"] = f"a pattern; matches {n}{'+' if capped else ''} paths"
+    elif finding["status"] == "missing":
+        finding["note"] = f"a pattern whose folder {folder_value} does not exist"
+    return finding
+
+
+def _check_one(
+    param: str, value: str, workspace: Path, containerized: bool, *, _pattern: bool = False
+) -> PathFinding:
     """Check a single path argument and describe what was found."""
+    if not _pattern and is_pattern(value):
+        return _check_pattern(param, value, workspace, containerized)
     role = classify_role(param)
+    if _pattern and role == "output":
+        # The fixed folder of an output pattern is where results go: it must exist.
+        role = "input"
     resolved = _resolve(value, workspace)
 
     def finding(
@@ -349,10 +444,42 @@ def _check_one(param: str, value: str, workspace: Path, containerized: bool) -> 
     if role == "output":
         parent = resolved.parent
         if not _safe_exists(parent):
+            # The tool creates its output folder; refusing the call only cost an
+            # extra turn (the model made the folder itself and asked again). Still
+            # inside the workspace, which was checked above. A folder that would be
+            # new at the top of the workspace is the shape of a typo, so it is
+            # shown on the card; deeper new folders are ordinary.
+            found = _nearest_existing_dir(resolved, workspace)
+            first_new = _first_missing(resolved, found) if found is not None else None
+            if found is None or first_new is None:
+                return finding(
+                    "parent_missing",
+                    "warning",
+                    f"the containing folder {parent.name or parent} does not exist",
+                    show_siblings=True,
+                )
+            rel = first_new.relative_to(workspace)
+            if _safe_exists(first_new):
+                # Something that is not a folder sits where a folder must be made.
+                return finding(
+                    "parent_missing",
+                    "error",
+                    f"{rel} is a file, so the folder cannot be created",
+                    show_siblings=True,
+                )
+            if found == workspace:
+                return finding(
+                    "parent_missing",
+                    "warning",
+                    f"creates a new folder {rel} at the top of the workspace",
+                    show_siblings=True,
+                )
+            return finding("parent_missing", "info", f"will be created, with the folder {rel}")
+        if not _safe_is_dir(parent):
             return finding(
                 "parent_missing",
                 "error",
-                f"the containing folder {parent.name or parent} does not exist",
+                f"{parent.name} is a file, not a folder",
                 show_siblings=True,
             )
         if exists:

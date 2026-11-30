@@ -143,6 +143,26 @@ class TestFailOpen:
         """Missing or malformed fields resolve to allow, never to deny."""
         assert pathguard.decide(inv)["decision"] == "allow"
 
+    def test_template_argument_is_allowed(self, workspace: Path) -> None:
+        """A stack's per-case template is checked by its folder, not refused as a file."""
+        (workspace / "study" / "p01").mkdir(parents=True)
+        (workspace / "study" / "p01" / "seg.nii.gz").write_bytes(b"")
+        template = str(workspace / "study" / "{id}" / "seg.nii.gz")
+        inv = _invocation(workspace, {"segmentation_template": template})
+        assert pathguard.decide(inv)["decision"] == "allow"
+
+    def test_template_in_a_missing_folder_is_denied(self, workspace: Path) -> None:
+        """A template under a folder that does not exist still fails, so it is refused."""
+        template = str(workspace / "nope" / "{id}" / "seg.nii.gz")
+        inv = _invocation(workspace, {"segmentation_template": template})
+        assert pathguard.decide(inv)["decision"] == "deny"
+
+    def test_output_in_a_new_folder_is_allowed(self, workspace: Path) -> None:
+        """The stack creates its output folder, so the call is not refused."""
+        (workspace / "results").mkdir()
+        inv = _invocation(workspace, {"output_dir": str(workspace / "results" / "a" / "b")})
+        assert pathguard.decide(inv)["decision"] == "allow"
+
     def test_unwritable_ledger_still_denies(
         self, workspace: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

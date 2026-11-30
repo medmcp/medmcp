@@ -6,6 +6,10 @@ Notable, user-visible changes to MedMCP. Format follows
 
 ## Unreleased
 
+### Added
+
+- Approvals: "Allow everything in this chat", off unless enabled in Settings › Advanced (with consent), runs a chat's later stack calls, new files and plain read or `mkdir` shell commands without asking; everything else still asks.
+
 ### Changed
 
 - Tool stacks: all cards are the same size; long descriptions open on click, the tool list from the card's footer.

@@ -120,7 +120,7 @@ package dependencies and are attributed in [`NOTICE`](NOTICE) instead.
 | @babel/runtime | 7.29.10 | MIT |
 | @fontsource/inter | 5.3.0 | OFL-1.1 |
 | @fontsource/jetbrains-mono | 5.3.0 | OFL-1.1 |
-| @lobehub/icons-static-svg | 1.104.0 | MIT |
+| @lobehub/icons-static-svg | 1.106.0 | MIT |
 | @lukeed/csprng | 1.1.0 | MIT |
 | @lukeed/uuid | 2.0.1 | MIT |
 | @niivue/niivue | 0.69.0 | BSD-2-Clause |

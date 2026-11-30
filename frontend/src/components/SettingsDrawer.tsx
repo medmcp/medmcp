@@ -238,7 +238,6 @@ export function SettingsDrawer({
             <div className="viewer-message">Loading…</div>
           ) : (
             <>
-              <div className="settings-section">General</div>
               <Row
                 label="Explain tool calls"
                 hint="Explains each permission prompt in plain language."
@@ -250,7 +249,7 @@ export function SettingsDrawer({
                   <div className="settings-row-label">Model</div>
                   <div className="settings-row-hint">The local model that answers chats.</div>
                 </div>
-                <button className="btn-plain" onClick={onManageModels}>
+                <button className="btn-quiet" onClick={onManageModels}>
                   Change…
                 </button>
               </div>
@@ -337,7 +336,7 @@ export function SettingsDrawer({
                         {externalSummary}
                       </div>
                     </div>
-                    <button className="btn-plain" onClick={onManageExternal}>
+                    <button className="btn-quiet" onClick={onManageExternal}>
                       Manage…
                     </button>
                   </div>
@@ -348,7 +347,7 @@ export function SettingsDrawer({
                         {cloudSummary}
                       </div>
                     </div>
-                    <button className="btn-plain" onClick={onManageCloud}>
+                    <button className="btn-quiet" onClick={onManageCloud}>
                       Manage…
                     </button>
                   </div>
@@ -375,7 +374,7 @@ export function SettingsDrawer({
             ) : (
               update.enabled && (
                 <button
-                  className="btn-plain"
+                  className="btn-quiet"
                   disabled={checking}
                   onClick={() => {
                     setChecking(true)
@@ -444,7 +443,7 @@ export function SettingsDrawer({
                 I understand that steps will run without my approval.
               </label>
               <div className="modal-actions">
-                <button className="btn-text" onClick={() => setConsenting(false)}>
+                <button className="btn-quiet" onClick={() => setConsenting(false)}>
                   Cancel
                 </button>
                 <button className="btn-primary" disabled={!understood} onClick={acceptAutoApprove}>

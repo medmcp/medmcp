@@ -1513,7 +1513,7 @@ function VolumeView({
           {info?.kind === 'label' && (
             <button
               className={legendOpen ? 'btn-icon active' : 'btn-icon'}
-              aria-label="Labels: names, volumes, isolate"
+              aria-label="Labels"
               onClick={() => setLegendOpen((v) => !v)}
             >
               <ListIcon />
@@ -2071,7 +2071,7 @@ export const Viewer = memo(function Viewer({
           {kind === 'volume' && (
             <button
               className="btn-icon"
-              aria-label="Save a PNG of the current view"
+              aria-label="Save snapshot"
               onClick={() => setSnapshotToken((t) => t + 1)}
             >
               <CameraIcon />

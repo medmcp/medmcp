@@ -184,11 +184,11 @@ function CloudModelSection({ onChanged }: { onChanged?: () => void }) {
               </div>
             </div>
             <div className="ext-mcp-server-actions">
-              <button className="btn-text" disabled={busy} onClick={() => setEditing(true)}>
+              <button className="btn-quiet" disabled={busy} onClick={() => setEditing(true)}>
                 Edit
               </button>
               <button
-                className="btn-text"
+                className="btn-quiet"
                 disabled={busy}
                 onClick={() =>
                   run(removeCloudModelConfig, (s) => ({
@@ -273,7 +273,7 @@ function CloudModelSection({ onChanged }: { onChanged?: () => void }) {
                 I understand and accept responsibility for data sent to this provider.
               </label>
               <div className="modal-actions">
-                <button className="btn-text" onClick={() => setConsenting(false)}>
+                <button className="btn-quiet" onClick={() => setConsenting(false)}>
                   Cancel
                 </button>
                 <button className="btn-primary" disabled={!understood || busy} onClick={accept}>
@@ -469,7 +469,7 @@ function ModelForm({
       )}
       <div className="ext-mcp-form-actions">
         {onCancel && (
-          <button type="button" className="btn-text" onClick={onCancel}>
+          <button type="button" className="btn-quiet" onClick={onCancel}>
             Cancel
           </button>
         )}

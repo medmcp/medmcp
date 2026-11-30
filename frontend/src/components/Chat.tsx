@@ -1426,7 +1426,7 @@ export const Chat = memo(function Chat({
                   {mid && !busy && (
                     <button
                       className="btn-icon rewind-btn"
-                      aria-label="Rewind the chat to before this message"
+                      aria-label="Rewind to here"
                       onClick={() => void askRewind(mid)}
                     >
                       <RewindIcon />

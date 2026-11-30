@@ -6,7 +6,8 @@
  * into the header and the panels behind it. Each such layer puts `modalLayer`
  * on its root as a ref; while layers are up, everything outside the topmost one
  * is `inert` (its backdrop excepted, which still closes it), Tab wraps inside
- * it, and closing it hands focus back to whatever held it before.
+ * it, Escape closes it, and closing it hands focus back to whatever held it
+ * before.
  *
  * A stack rather than a flag, because layers nest: a confirmation over a
  * window, a window over the drawer. Portalled dialogs take part the same way:
@@ -49,9 +50,32 @@ function tabbable(root: HTMLElement): HTMLElement[] {
   )
 }
 
+/** The backdrop that closes a layer: the element before it, or, for a dialog
+ *  portalled inside its own backdrop, the one around it. */
+function backdropOf(el: HTMLElement): HTMLElement | null {
+  const around = el.parentElement
+  if (around?.matches(BACKDROPS)) return around
+  const before = el.previousElementSibling
+  return before instanceof HTMLElement && before.matches(BACKDROPS) ? before : null
+}
+
 function onKeyDown(e: KeyboardEvent) {
   const top = layers[layers.length - 1]
-  if (!top || e.key !== 'Tab' || e.ctrlKey || e.metaKey || e.altKey) return
+  if (!top || e.ctrlKey || e.metaKey || e.altKey) return
+  // Escape closes the topmost layer and only that one, by the same path a click
+  // on its backdrop takes, so a layer that refuses to close just now (an update
+  // in progress) refuses here too. Decided in one place: with a listener per
+  // window, some windows closed and others did not, and a confirmation took
+  // the window under it along.
+  if (e.key === 'Escape' && !e.isComposing) {
+    const backdrop = backdropOf(top.el)
+    if (!backdrop) return
+    e.preventDefault()
+    e.stopPropagation()
+    backdrop.click()
+    return
+  }
+  if (e.key !== 'Tab') return
   const stops = tabbable(top.el)
   const active = document.activeElement
   if (stops.length === 0) {

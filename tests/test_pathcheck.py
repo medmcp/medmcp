@@ -370,3 +370,82 @@ class TestArgumentShapes:
         """A pathological argument object cannot produce an unreadable dialog."""
         args = {f"input_{i}_path": f"/x/{i}.nii.gz" for i in range(60)}
         assert len(pathcheck.check_tool_call_paths(args, workspace)) <= 24
+
+
+class TestPathPatterns:
+    """A template or glob names many files: it is checked by its fixed folder."""
+
+    @pytest.fixture
+    def cases(self, workspace: Path) -> Path:
+        """Two case folders, each with one segmentation."""
+        for case in ("p01", "p02"):
+            (workspace / "study" / case).mkdir(parents=True)
+            (workspace / "study" / case / "seg.nii.gz").write_bytes(b"")
+        return workspace
+
+    @pytest.mark.parametrize(
+        "value", ["study/{id}/seg.nii.gz", "study/<id>/seg.nii.gz", "study/*/seg.nii.gz"]
+    )
+    def test_template_with_existing_folder_is_not_refused(self, cases: Path, value: str) -> None:
+        """The regression: "template" made it an input, and no such file exists."""
+        args = {"segmentation_template": str(cases / value)}
+        (finding,) = pathcheck.check_tool_call_paths(args, cases, containerized=True)
+        assert finding["severity"] == "info"
+        assert finding["status"] == "ok"
+        assert finding["value"] == str(cases / value)
+        assert "matches 2 paths" in finding["note"]
+
+    def test_template_whose_folder_is_missing_is_an_error(self, cases: Path) -> None:
+        """A fixed folder that does not exist still proves the call will fail."""
+        args = {"segmentation_template": str(cases / "stdy" / "{id}" / "seg.nii.gz")}
+        (finding,) = pathcheck.check_tool_call_paths(args, cases, containerized=True)
+        assert finding["severity"] == "error"
+        assert finding["status"] == "missing"
+        assert "stdy" in finding["note"]
+        assert finding["nearest"] == "."
+
+    def test_template_matching_nothing_is_only_a_warning(self, cases: Path) -> None:
+        """The folder exists but no file fits: worth a look, never a refusal."""
+        args = {"segmentation_template": str(cases / "study" / "{id}" / "mask.nii.gz")}
+        (finding,) = pathcheck.check_tool_call_paths(args, cases, containerized=True)
+        assert finding["severity"] == "warning"
+        assert "nothing" in finding["note"]
+
+    def test_template_outside_the_workspace_is_still_refused(self, cases: Path) -> None:
+        """Only the fixed folder is checked, and it must be inside the workspace."""
+        outside = Path(str(cases) + "-other") / "{id}" / "seg.nii.gz"
+        args = {"segmentation_template": str(outside)}
+        (finding,) = pathcheck.check_tool_call_paths(args, cases, containerized=True)
+        assert finding["status"] == "outside_workspace"
+        assert finding["severity"] == "error"
+
+    def test_glob_in_a_list_of_paths(self, cases: Path) -> None:
+        """Each list element that is a pattern is checked the same way."""
+        args = {"segmentation_paths": [str(cases / "study" / "*" / "seg.nii.gz")]}
+        (finding,) = pathcheck.check_tool_call_paths(args, cases, containerized=True)
+        assert finding["status"] == "ok"
+
+    def test_a_recursive_glob_is_not_walked(
+        self, cases: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``**`` is checked by its folder only; counting would walk the whole tree."""
+
+        def _walk(*_: object) -> tuple[int, bool]:
+            raise AssertionError("a ** pattern must not be counted")
+
+        monkeypatch.setattr(pathcheck, "_count_matches", _walk)
+        args = {"segmentation_paths": [str(cases / "study" / "**" / "none.nii.gz")]}
+        (finding,) = pathcheck.check_tool_call_paths(args, cases, containerized=True)
+        assert finding["status"] == "ok"
+        assert finding["note"] == "a pattern; its folder exists"
+
+    def test_pattern_split(self) -> None:
+        """The fixed folder ends before the first part that varies."""
+        assert pathcheck.pattern_split("/data/{id}/seg.nii.gz") == ("/data", "{id}/seg.nii.gz")
+        assert pathcheck.pattern_split("<id>/x.nii") == ("", "<id>/x.nii")
+        assert pathcheck.pattern_split("/data/a.nii") == ("/data/a.nii", "")
+
+    def test_literal_path_is_not_a_pattern(self) -> None:
+        """Placeholders and wildcards make a pattern; a plain path is not one."""
+        assert not pathcheck.is_pattern("/data/sub-01/t1.nii.gz")
+        assert pathcheck.is_pattern("/data/{case}/t1.nii.gz")

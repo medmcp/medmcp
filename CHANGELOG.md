@@ -8,7 +8,7 @@ Notable, user-visible changes to MedMCP. Format follows
 
 ### Added
 
-- Approvals: "Allow everything in this chat", off unless enabled in Settings › Advanced (with consent), runs a chat's later steps without asking; changing or deleting files, network access, paths outside the workspace, background jobs, destructive tools and assistant code still ask.
+- Approvals: "Allow everything in this chat", off unless enabled in Settings › Advanced (with consent), runs a chat's later stack calls, new files and plain read or `mkdir` shell commands without asking; everything else still asks.
 
 ### Changed
 

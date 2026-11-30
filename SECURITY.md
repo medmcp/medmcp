@@ -72,10 +72,13 @@ user control:
 - **"Allow everything in this chat" is off unless you switch it on.** Settings ›
   Advanced can enable it after a consent dialog (`MEDMCP_CHAT_AUTO_APPROVE=0`
   forbids it). Chosen in an approval, it lets that chat's later steps run
-  without asking, each one audit-logged. Deleting or changing existing files,
-  network access, paths outside the workspace, background jobs, destructive
-  tools and code the assistant wrote still ask every time. Switching it off
-  ends it in every chat and withdraws the consent.
+  without asking, each one audit-logged with its arguments. It covers only
+  stack tools, new files from `write_file`, and plain shell commands that read
+  or make folders (`ls`, `cat`, `grep`, `mkdir`, …) inside the workspace.
+  Everything else asks every time, including changing existing files, network
+  access, paths outside the workspace, background jobs, destructive tools and
+  code the assistant wrote. Switching it off ends it in every chat and
+  withdraws the consent.
 - **What approving a command grants.** A shell command runs with the agent's
   rights. In a `docker compose` install the agent has its own container: the
   workspace, its own configuration read-only, and nothing else — no Docker

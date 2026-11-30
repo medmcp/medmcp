@@ -424,9 +424,10 @@ export function SettingsDrawer({
                   then act on it with nobody looking.
                 </li>
                 <li>
-                  Still asked every time: deleting or changing existing files, network access,
-                  paths outside the workspace, background jobs, destructive tools and code the
-                  assistant wrote.
+                  It covers stack tools, new files and shell commands that only read or make
+                  folders. Everything else still asks, including deleting or changing existing
+                  files, network access, paths outside the workspace, background jobs, destructive
+                  tools and code the assistant wrote.
                 </li>
                 <li>Every step that runs this way is recorded in the audit log and provenance.</li>
                 <li>

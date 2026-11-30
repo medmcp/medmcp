@@ -1224,6 +1224,10 @@ class TestReadOnlyGrantForTheChat:
             ("ls | xargs rm", False),
             ("ls && rm x", False),
             ("echo hi", False),
+            ("grep --file=/etc/passwd x a.csv", False),
+            ("grep -f/etc/passwd x a.csv", False),
+            ("grep --file={ws}/p.txt x a.csv", True),
+            ("cat -v../secret", False),
         ],
     )
     def test_read_only_command(self, command: str, read_only: bool, tmp_path: Path) -> None:
@@ -3332,6 +3336,26 @@ class TestAllowEverythingInThisChat:
             ("bash", {"command": "sed -i 's/a/b/' results.csv"}),
             ("web_fetch", {"url": "https://example.org/?q=sub-01"}),
             ("bash", {"command": "curl https://example.org/?id=sub-01"}),
+            # Quoting, a path or an expansion in front of the name: never a match.
+            ("bash", {"command": "r''m results.csv"}),
+            ("bash", {"command": "/bin/r\\m results.csv"}),
+            ("bash", {"command": "X=r; ${X}m results.csv"}),
+            ("bash", {"command": "p''ython3 -c 'import shutil; shutil.rmtree(\"study\")'"}),
+            ("bash", {"command": "find . -exec r''m {} +"}),
+            # Redirects the old pattern missed.
+            ("bash", {"command": "sort a 1> results.csv"}),
+            ("bash", {"command": "ls &> results.csv"}),
+            # Commands that change or remove files without looking like it.
+            ("bash", {"command": "gzip results.csv"}),
+            ("bash", {"command": "ln -sf /dev/null results.csv"}),
+            ("bash", {"command": "git clean -fdx"}),
+            ("bash", {"command": "ls | xargs rm"}),
+            # Reads outside the workspace.
+            ("bash", {"command": "cat /etc/passwd"}),
+            ("bash", {"command": "grep --file=/etc/passwd x results.csv"}),
+            # Tools it never covers, and a name it cannot tell.
+            ("medmcp-tasks_cancel_task", {"task_id": "t1"}),
+            ("c2-unknown", {"command": "ls"}),
         ],
         ids=[
             "delete",
@@ -3345,6 +3369,21 @@ class TestAllowEverythingInThisChat:
             "sed-i",
             "web-fetch",
             "curl",
+            "quoted-rm",
+            "escaped-rm",
+            "expanded-rm",
+            "quoted-python",
+            "find-exec",
+            "fd-redirect",
+            "amp-redirect",
+            "gzip",
+            "ln-sf",
+            "git-clean",
+            "xargs-rm",
+            "read-outside",
+            "flag-path-outside",
+            "cancel-task",
+            "unknown-tool",
         ],
     )
     async def test_risky_calls_still_ask_without_the_option(
@@ -3382,6 +3421,32 @@ class TestAllowEverythingInThisChat:
         req = self._request(2, "medmcp-cohort_erase", path=str(tmp_path / "study"))
         await self._answer(conn, req, "allow_once")
         assert len(self._dialogs(conn)) == 2
+
+    async def test_a_new_file_behind_a_link_out_of_the_workspace_asks(
+        self, responses: list[tuple[int, object]], tmp_path: Path
+    ) -> None:
+        """write_file into a symlinked folder counts where the link points, not where it sits."""
+        outside = tmp_path.parent / f"{tmp_path.name}-outside"
+        outside.mkdir()
+        (tmp_path / "out_link").symlink_to(outside)
+        conn, _ = _connection()
+        await self._turn_on(conn)
+        req = self._request(2, "write_file", path=str(tmp_path / "out_link" / "new.txt"))
+        await self._answer(conn, req, "allow_once")
+        assert len(self._dialogs(conn)) == 2
+
+    async def test_the_audit_line_carries_the_arguments(
+        self,
+        responses: list[tuple[int, object]],
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """No person saw an auto-approved call, so its arguments are in the audit trail."""
+        conn, _ = _connection()
+        await self._turn_on(conn)
+        with caplog.at_level(logging.INFO, logger="medmcp.audit"):
+            await conn._handle_permission(self._request(2, "bash", command="mkdir -p sub-07/anat"))
+        (line,) = [r.getMessage() for r in caplog.records if "auto-approved" in r.getMessage()]
+        assert "mkdir -p sub-07/anat" in line
 
     async def test_it_can_be_turned_off_and_a_new_chat_asks_again(
         self, responses: list[tuple[int, object]]

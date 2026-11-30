@@ -3392,6 +3392,10 @@ _READ_ONLY_SESSION_PATTERNS = frozenset(
         "sha256sum",
     )
 )
+_READ_ONLY_COMMANDS = frozenset(p.removesuffix(" *") for p in _READ_ONLY_SESSION_PATTERNS)
+# The shell commands "Allow everything in this chat" may answer: the read-only
+# ones, and a few that only make folders or print. Anything else asks.
+_AUTO_APPROVE_SHELL_COMMANDS = _READ_ONLY_COMMANDS | {"mkdir", "echo", "printf"}
 
 
 def _read_only_approval_enabled() -> bool:
@@ -3428,33 +3432,74 @@ def _auto_approve_covers(
     rule_keys: list[str],
     path_findings: list[Any],
     *,
+    stack_tool: bool,
     external: bool,
     task_tool: str | None,
 ) -> bool:
     """Whether "Allow everything in this chat" may answer this call without a dialog.
 
-    Never a call that needs a look (a destructive tool, a background job, an
-    overwrite, a path outside the workspace or one that does not resolve), a
-    shell command the fixed rules label as deleting files, changing the system,
-    hiding code or sending data out, anything that uses the network, a change to
-    a file that exists (``edit``, ``write_file`` onto one, a shell redirect,
-    ``mv``/``cp``/``sed -i`` …), code the assistant wrote itself, an external
-    server's tool, or ``cancel_task``: those ask on every call.
+    An allow-list, so a call the core does not recognise asks. Covered are:
+
+    * an installed stack's tool (*stack_tool*), unless the call needs a look (a
+      destructive tool, a background job, an overwrite, a path outside the
+      workspace or one that does not resolve) or its stack has network access;
+    * ``bash`` running only plain commands from :data:`_AUTO_APPROVE_SHELL_COMMANDS`
+      inside the workspace, parsed rather than pattern-matched
+      (:func:`_is_plain_command`);
+    * ``write_file`` of a new file that is not code, inside the workspace once
+      symlinks are followed.
+
+    Everything else asks: ``edit``, ``web_fetch``, the shell's background
+    processes, an external server's tool, the core's task tools, and any tool
+    whose name could not be told.
     """
     if _call_needs_a_look(rule_keys, path_findings):
         return False
     if _AUTO_APPROVE_NEVER_KEYS & set(rule_keys) or external:
         return False
-    if tool == "edit":
+    if stack_tool:
+        return True
+    if tool == "bash":
+        command = arguments.get("command")
+        return isinstance(command, str) and _is_plain_command(
+            command, WORKSPACE_ROOT, _AUTO_APPROVE_SHELL_COMMANDS
+        )
+    if tool == "write_file":
+        return _is_new_file_in_workspace(arguments.get("path"))
+    return False
+
+
+def _is_new_file_in_workspace(value: object) -> bool:
+    """Whether *value* names a file that does not exist yet, inside the workspace.
+
+    Resolved with symlinks followed, so a link inside the workspace that points
+    outside it does not count as inside.
+    """
+    if not isinstance(value, str) or not value.strip():
         return False
-    if tool == "write_file" and any(f.get("status") == "ok" for f in path_findings):
+    path = Path(value)
+    if not path.is_absolute():
+        path = WORKSPACE_ROOT / path
+    try:
+        resolved = path.resolve()
+        return resolved.is_relative_to(WORKSPACE_ROOT.resolve()) and not resolved.exists()
+    except (OSError, RuntimeError):
         return False
-    command = arguments.get("command")
-    if tool == "bash" and riskcheck.may_replace_files(
-        command if isinstance(command, str) else str(arguments)
-    ):
-        return False
-    return task_tool != tasks.CANCEL_TASK
+
+
+_AUDIT_ARGUMENTS_LIMIT = 300
+
+
+def _clip_arguments(raw_input: object) -> str:
+    """A call's arguments for an audit line, as JSON, clipped.
+
+    No person saw an auto-approved call's arguments, so the audit trail carries them.
+    """
+    try:
+        text = json.dumps(pathcheck.coerce_arguments(raw_input), ensure_ascii=False)
+    except (TypeError, ValueError):
+        text = str(raw_input)
+    return _clip_output(text, _AUDIT_ARGUMENTS_LIMIT)
 
 
 def _stack_tool_approval_enabled() -> bool:
@@ -3553,11 +3598,39 @@ _PLAIN_COMMAND_NODES = frozenset(
 def _is_read_only_command(command: str, workspace: Path) -> bool:
     """Whether *command* only reads files inside *workspace*.
 
-    Every simple command in it (across pipes, ``;``, ``&&`` and ``||``) must be one
-    of :data:`_READ_ONLY_SESSION_PATTERNS`, every redirect harmless (see
-    :func:`_redirects_are_harmless`), and every absolute path argument inside the
-    workspace; ``..``, ``~`` and anything but plain words disqualify it. Parsed with
-    the same bash grammar vibe uses; a command that does not parse is not read-only.
+    Every simple command in it must be one of :data:`_READ_ONLY_SESSION_PATTERNS`;
+    see :func:`_is_plain_command` for the rest.
+    """
+    return _is_plain_command(command, workspace, _READ_ONLY_COMMANDS)
+
+
+def _path_candidates(word: str) -> list[str]:
+    """The absolute paths an argument word may name: itself, or inside a flag.
+
+    ``/etc/x`` names itself; ``--file=/etc/x`` and ``-f/etc/x`` carry one after
+    the ``=`` or from the first ``/``.
+    """
+    if word.startswith("/"):
+        return [word]
+    if word.startswith("-"):
+        if "=" in word:
+            value = word.split("=", 1)[1]
+            return [value] if value.startswith("/") else []
+        if "/" in word:
+            return [word[word.index("/") :]]
+    return []
+
+
+def _is_plain_command(command: str, workspace: Path, allowed: frozenset[str]) -> bool:
+    """Whether *command* is plain shell made only of *allowed* commands, inside *workspace*.
+
+    Every simple command in it (across pipes, ``;``, ``&&`` and ``||``) must be
+    named, as a bare word, by one of *allowed*; every redirect harmless (see
+    :func:`_redirects_are_harmless`); and every absolute path argument, also one
+    inside a flag (``--file=/x``), inside the workspace. ``..``, ``~`` and anything
+    but plain words disqualify it. Parsed with the same bash grammar vibe uses, so
+    quoting (``r''m``), a directory in front of the name (``/bin/rm``), expansions
+    and substitutions never match a name; a command that does not parse is not plain.
     """
     if not command.strip() or not _redirects_are_harmless(command):
         return False
@@ -3569,7 +3642,6 @@ def _is_read_only_command(command: str, workspace: Path) -> bool:
         return False
     if root.has_error:
         return False
-    allowed = {p.removesuffix(" *") for p in _READ_ONLY_SESSION_PATTERNS}
     root_dir = workspace.resolve()
 
     def ok(node: Node) -> bool:
@@ -3586,9 +3658,12 @@ def _is_read_only_command(command: str, workspace: Path) -> bool:
                     continue
                 # Quotes only group; '/etc/"passwd"' is the path /etc/passwd.
                 word = (arg.text or b"").decode("utf-8").replace('"', "").replace("'", "")
-                if word.startswith("~") or ".." in word.split("/"):
+                if word.startswith("~") or "=~" in word or "../" in word or word.endswith(".."):
                     return False
-                if word.startswith("/") and not Path(word).resolve().is_relative_to(root_dir):
+                if any(
+                    not Path(path).resolve().is_relative_to(root_dir)
+                    for path in _path_candidates(word)
+                ):
                     return False
         return all(ok(child) for child in node.children)
 
@@ -4760,6 +4835,7 @@ class _ChatConnection:
                 pathcheck.coerce_arguments(tool_call.get("rawInput")),
                 rule_keys,
                 path_findings,
+                stack_tool=stack_tool,
                 external=external,
                 task_tool=task_tool,
             )
@@ -4767,10 +4843,11 @@ class _ChatConnection:
         # "Allow everything in this chat" is on and covers this call: no dialog.
         if auto_ok and self._auto_approve is not None:
             _audit.info(
-                "auto-approved (allow everything in this chat, on since %s by %s): %s",
+                "auto-approved (allow everything in this chat, on since %s by %s): %s %s",
                 self._auto_approve["since"],
                 self._auto_approve["by"],
                 title,
+                _clip_arguments(tool_call.get("rawInput")),
             )
             await self._resolve_permission(req_id_raw, title, cached, "allow_once", auto=True)
             return

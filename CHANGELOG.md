@@ -6,6 +6,10 @@ Notable, user-visible changes to MedMCP. Format follows
 
 ## Unreleased
 
+### Added
+
+- Approvals: "Allow everything in this chat", off unless enabled in Settings › Advanced (with consent), runs a chat's later stack calls, new files and plain read or `mkdir` shell commands without asking; everything else still asks.
+
 ### Changed
 
 - Prompt: after starting a background task the assistant says it is running and ends its reply, and it never waits with `sleep` or polls with `ls`. Before, it sometimes polled a running task in a loop.
@@ -13,6 +17,11 @@ Notable, user-visible changes to MedMCP. Format follows
 ### Changed
 
 - Tool stacks: all cards are the same size; long descriptions open on click, the tool list from the card's footer.
+
+### Fixed
+
+- Path guard: a stack tool's path template or glob (`/data/{id}/seg.nii.gz`, `<id>`, `*`) is checked by its folder, which must exist inside the workspace. Before, a template was refused as a file that does not exist.
+- Path guard: a stack call may write into an output folder that does not exist yet inside the workspace; the tool creates it, and a new folder at the top of the workspace shows on the approval card. Before, the call was refused and the assistant had to make the folder first.
 
 ## 0.9.0 — 2026-11-24
 

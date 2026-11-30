@@ -12,6 +12,7 @@ Notable, user-visible changes to MedMCP. Format follows
 
 ### Changed
 
+- Prompt: after starting a background task the assistant says it is running and ends its reply, and it never waits with `sleep` or polls with `ls`. Before, it sometimes polled a running task in a loop.
 - Tool stacks: all cards are the same size; long descriptions open on click, the tool list from the card's footer.
 
 ### Fixed

@@ -19,6 +19,7 @@ Notable, user-visible changes to MedMCP. Format follows
 
 - Path guard: a stack tool's path template or glob (`/data/{id}/seg.nii.gz`, `<id>`, `*`) is checked by its folder, which must exist inside the workspace. Before, a template was refused as a file that does not exist.
 - Path guard: a stack call may write into an output folder that does not exist yet inside the workspace; the tool creates it, and a new folder at the top of the workspace shows on the approval card. Before, the call was refused and the assistant had to make the folder first.
+- Workflows: a selection whose sequence names contain a hyphen (`T1-MPRAGE`, `T2-FLAIR`) rolls out; before, its roles were refused as malformed.
 
 ## 0.9.0 — 2026-11-24
 

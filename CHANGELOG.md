@@ -6,13 +6,17 @@ Notable, user-visible changes to MedMCP. Format follows
 
 ## Unreleased
 
-### Fixed
+### Added
 
-- Path guard: a stack call may write into an output folder that does not exist yet inside the workspace; the tool creates it, and a new folder at the top of the workspace shows on the approval card. Before, the call was refused and the assistant had to make the folder first.
+- Approvals: "Allow everything in this chat", off unless enabled in Settings › Advanced (with consent), runs a chat's later stack calls, new files and plain read or `mkdir` shell commands without asking; everything else still asks.
 
 ### Changed
 
 - Tool stacks: all cards are the same size; long descriptions open on click, the tool list from the card's footer.
+
+### Fixed
+
+- Path guard: a stack call may write into an output folder that does not exist yet inside the workspace; the tool creates it, and a new folder at the top of the workspace shows on the approval card. Before, the call was refused and the assistant had to make the folder first.
 
 ## 0.9.0 — 2026-11-24
 

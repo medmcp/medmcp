@@ -417,7 +417,44 @@ function loadViewerSettings(): ViewerSettings {
   }
 }
 
-const CROSSHAIR_WIDTH_PERCENT = 0.3
+/** The crosshair's width on screen, in CSS pixels, at any window size, zoom
+ *  or volume. Below one device pixel a line falls between pixel centres and
+ *  vanishes from some panes; 1.5 shows every line at both 1x and 2x. */
+const CROSSHAIR_CSS_PX = 1.5
+
+/** Niivue draws the crosshair as geometry sized in millimetres and rebuilds it
+ *  only when the crosshair moves. Forget the cached position so the next draw
+ *  rebuilds it at the current width. */
+function rebuildCrosshair(nv: Niivue): void {
+  if (nv.crosshairs3D) nv.crosshairs3D.mm = Float32Array.of(NaN, NaN, NaN, NaN)
+}
+
+/** Keep the crosshair at CROSSHAIR_CSS_PX on screen. Niivue only sizes it in
+ *  voxels, millimetres or a percent of the volume, so a fixed width turns
+ *  thinner than a pixel on a small pane (it vanished depending on the window
+ *  size). After every draw — Niivue calls drawScene for its own redraws too —
+ *  the width is re-derived from the panes' scale and, when it changed, the
+ *  scene is drawn once more. A width of 0 (crosshair off) is left alone. */
+function keepCrosshairOnScreen(nv: Niivue): void {
+  const draw = nv.drawScene.bind(nv)
+  nv.drawScene = () => {
+    const out = draw()
+    if (nv.opts.crosshairWidth <= 0) return out
+    let pxPerMm = Infinity
+    for (const tile of nv.screenSlices) {
+      if (tile.axCorSag === SLICE_TYPE.RENDER || tile.fovMM.length < 2 || tile.fovMM[0] <= 0) {
+        continue
+      }
+      pxPerMm = Math.min(pxPerMm, tile.leftTopWidthHeight[2] / tile.fovMM[0])
+    }
+    if (!Number.isFinite(pxPerMm) || pxPerMm <= 0) return out
+    const mm = (CROSSHAIR_CSS_PX * (nv.uiData.dpr || 1)) / pxPerMm
+    if (Math.abs(mm - nv.opts.crosshairWidth) <= 0.02 * mm) return out
+    nv.opts.crosshairWidth = mm
+    rebuildCrosshair(nv)
+    return draw()
+  }
+}
 
 /** Apply the full settings set to a live Niivue instance (idempotent).
  *  Niivue filters every layer the same way, and a label map sampled linearly
@@ -426,11 +463,12 @@ function applyViewerSettings(nv: Niivue, s: ViewerSettings, labelOverlay: boolea
   nv.setInterpolation(s.interpolation === 'nearest' || labelOverlay)
   nv.setRadiologicalConvention(s.radiological)
   nv.setSliceType(SLICE_TYPE_BY_PLANE[s.slicePlane])
-  // Niivue sizes the crosshair in voxels by default, so it is thick on a
-  // coarse volume, thin on a fine one and grows when zooming in. A fraction
-  // of the field of view keeps it the same on screen for any volume.
-  nv.opts.crosshairWidthUnit = 'percent'
-  nv.setCrosshairWidth(s.crosshair ? CROSSHAIR_WIDTH_PERCENT : 0)
+  // In millimetres, re-derived after each draw (keepCrosshairOnScreen): any
+  // width above 0 turns it on, and the draw below corrects it.
+  nv.opts.crosshairWidthUnit = 'mm'
+  if (!s.crosshair) nv.setCrosshairWidth(0)
+  else if (nv.opts.crosshairWidth <= 0) nv.setCrosshairWidth(1)
+  rebuildCrosshair(nv)
   nv.opts.multiplanarShowRender = s.showRender ? SHOW_RENDER.ALWAYS : SHOW_RENDER.NEVER
   nv.drawScene()
 }
@@ -1038,6 +1076,7 @@ function VolumeView({
       dragAndDropEnabled: false,
     })
     nvRef.current = nv
+    keepCrosshairOnScreen(nv)
     // Crosshair readout. Niivue fires this on every pointer move over the
     // canvas; coalesce to one React update per frame.
     let pending: Readout | null = null

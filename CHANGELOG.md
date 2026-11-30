@@ -6,6 +6,10 @@ Notable, user-visible changes to MedMCP. Format follows
 
 ## Unreleased
 
+### Fixed
+
+- Viewer: the crosshair stays visible at any window size (1.5 px on screen); before, it vanished from some panes when the viewer was small.
+
 ## 0.9.1 — 2026-11-30
 
 ### Added

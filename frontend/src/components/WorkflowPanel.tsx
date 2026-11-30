@@ -39,7 +39,7 @@ import {
   RefreshIcon,
   StopSquareIcon,
   TableIcon,
-  UploadIcon,
+  FileImportIcon,
   XIcon,
 } from './icons'
 
@@ -1234,7 +1234,7 @@ export const WorkflowPanel = memo(function WorkflowPanel({
                   {single ? '' : ` ${retryRuns.length}`}
                 </button>
               )}
-              <button className="btn-plain" onClick={closeRun}>
+              <button className="btn-quiet" onClick={closeRun}>
                 Close
               </button>
             </>
@@ -1561,7 +1561,7 @@ export const WorkflowPanel = memo(function WorkflowPanel({
               className="btn-primary"
               type="submit"
               disabled={!canRun}
-            aria-label={
+            aria-description={
               canRun
                 ? 'Run these exact steps. No LLM, no permission prompts.'
                 : complete === 0
@@ -1579,7 +1579,7 @@ export const WorkflowPanel = memo(function WorkflowPanel({
                   : 'Run'}
             </button>
           )}
-          <button className="btn-plain" type="button" onClick={() => setMode({ kind: 'view' })}>
+          <button className="btn-quiet" type="button" onClick={() => setMode({ kind: 'view' })}>
             Cancel
           </button>
           {complete > 0 && !ready && <span className="wf-recent-muted">Checking inputs…</span>}
@@ -1620,7 +1620,7 @@ export const WorkflowPanel = memo(function WorkflowPanel({
             <button
               className="btn-primary wf-run-btn"
               disabled={!d.replayable}
-              aria-label={
+              aria-description={
                 d.replayable
                   ? 'Run these exact steps on new inputs. No LLM involved.'
                   : (d.replay_error ?? '')
@@ -1631,19 +1631,19 @@ export const WorkflowPanel = memo(function WorkflowPanel({
             </button>
             <span className="wf-actions-secondary">
               <button
-                className="btn-text"
+                className="btn-quiet"
                 onClick={() => setMode({ kind: 'rename', value: d.name })}
               >
                 Rename
               </button>
               <button
-                className="btn-text"
-                aria-label="Export as a shareable .workflow.yaml file"
+                className="btn-quiet"
+                aria-description="Saves a shareable .workflow.yaml file"
                 onClick={() => void exportFile(d.name)}
               >
                 Export
               </button>
-              <button className="btn-text wf-delete" onClick={() => remove(d.name)}>
+              <button className="btn-quiet wf-delete" onClick={() => remove(d.name)}>
                 Delete
               </button>
             </span>
@@ -1674,7 +1674,7 @@ export const WorkflowPanel = memo(function WorkflowPanel({
             <button className="btn-primary" type="submit">
               Rename
             </button>
-            <button className="btn-plain" type="button" onClick={() => setMode({ kind: 'view' })}>
+            <button className="btn-quiet" type="button" onClick={() => setMode({ kind: 'view' })}>
               Cancel
             </button>
           </div>
@@ -1694,7 +1694,7 @@ export const WorkflowPanel = memo(function WorkflowPanel({
             className="btn-icon"
             aria-label={
               distillSessionId
-                ? 'Save the current chat as a reusable workflow'
+                ? 'Save chat as workflow'
                 : 'Send a message in the chat first'
             }
             disabled={!distillSessionId || busy !== null}
@@ -1704,11 +1704,11 @@ export const WorkflowPanel = memo(function WorkflowPanel({
           </button>
           <button
             className="btn-icon"
-            aria-label="Import a shared workflow (.workflow.yaml)"
+            aria-label="Import workflow"
             disabled={busy !== null}
             onClick={() => fileInputRef.current?.click()}
           >
-            <UploadIcon />
+            <FileImportIcon />
           </button>
           <button className="btn-icon" aria-label="Refresh" onClick={() => void reload()}>
             <RefreshIcon />

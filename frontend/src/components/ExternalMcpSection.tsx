@@ -199,7 +199,7 @@ export function ExternalMcpSection({ onChanged }: ExternalMcpSectionProps) {
                   }
                 />
                 <button
-                  className="btn-text"
+                  className="btn-quiet"
                   disabled={busy}
                   onClick={() =>
                     run(
@@ -230,7 +230,7 @@ export function ExternalMcpSection({ onChanged }: ExternalMcpSectionProps) {
               }
             />
           ) : (
-            <button className="btn-text" disabled={busy} onClick={() => setAdding(true)}>
+            <button className="btn-quiet" disabled={busy} onClick={() => setAdding(true)}>
               + Add server
             </button>
           )}
@@ -290,7 +290,7 @@ export function ExternalMcpSection({ onChanged }: ExternalMcpSectionProps) {
                 I understand and accept responsibility for data sent to external servers.
               </label>
               <div className="modal-actions">
-                <button className="btn-text" onClick={() => setConsenting(false)}>
+                <button className="btn-quiet" onClick={() => setConsenting(false)}>
                   Cancel
                 </button>
                 <button className="btn-primary" disabled={!understood || busy} onClick={accept}>
@@ -339,10 +339,10 @@ function ReplaceTokenForm({
         placeholder="new token"
         onChange={(e) => setValue(e.target.value)}
       />
-      <button className="btn-plain" type="submit" disabled={busy || !value.trim()}>
+      <button className="btn-quiet" type="submit" disabled={busy || !value.trim()}>
         Save
       </button>
-      <button className="btn-plain" type="button" onClick={onCancel}>
+      <button className="btn-quiet" type="button" onClick={onCancel}>
         Cancel
       </button>
     </form>
@@ -502,7 +502,7 @@ function AddServerForm({
         ))}
 
       <div className="ext-mcp-form-actions">
-        <button type="button" className="btn-text" onClick={onCancel}>
+        <button type="button" className="btn-quiet" onClick={onCancel}>
           Cancel
         </button>
         <button type="submit" className="btn-primary" disabled={busy || !name || !url}>

@@ -268,14 +268,14 @@ export function ChatsMenu({
             {timeLabel(s.updatedAt)}
             {/* Says which chat you are in, rather than leaving it to a colour a
                 hover can imitate. */}
-            {isCurrent && <span className="session-current-tag">open</span>}
+            {isCurrent && <span className="session-current-tag">Open</span>}
           </span>
         </span>
         <span className="session-actions">
           {!isArchived && isCurrent && (
             <button
               className="btn-icon"
-              aria-label="Branch this chat (duplicate to try a different path)"
+              aria-label="Branch chat"
               onClick={() => branch(s.id)}
             >
               <BranchIcon />
@@ -295,7 +295,7 @@ export function ChatsMenu({
           )}
           <button
             className="btn-icon"
-            aria-label="Export (printable page, save as PDF)"
+            aria-label="Export chat"
             onClick={() =>
               window.open(`/api/sessions/${encodeURIComponent(s.id)}/export`, '_blank', 'noopener')
             }

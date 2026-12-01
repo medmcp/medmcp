@@ -197,7 +197,7 @@ button:active:is(
     .json-toggle,
     .wf-output-link,
     .wf-itemrow,
-    .wf-derived-toggle,
+    .wf-args-toggle,
     .vs-advanced-toggle,
     .settings-advanced-toggle,
     .ext-mcp-token-mode,
@@ -2694,6 +2694,52 @@ textarea::placeholder {
   color: var(--text);
 }
 
+/* A path field's completions: the entries of the folder typed so far. Portalled
+   and placed from the field's rectangle (PathCompletion.tsx), like the Chats
+   menu, so the panel's clipping cannot cut it. */
+.path-complete {
+  position: fixed;
+  z-index: 31;
+  margin: 0;
+  padding: 4px;
+  list-style: none;
+  overflow: auto;
+  background: var(--dark2);
+  border: 1px solid var(--border2);
+  border-radius: var(--r-md);
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.5);
+}
+
+.path-complete-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 6px;
+  border-radius: var(--r-sm);
+  font-size: 12px;
+  color: var(--muted2);
+  cursor: pointer;
+}
+
+.path-complete-item svg {
+  flex-shrink: 0;
+  color: var(--muted);
+}
+
+.path-complete-item.active {
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--text);
+}
+
+.path-complete-name {
+  overflow: hidden;
+  font-family: var(--mono);
+  line-height: 16px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
 .chats-menu-empty {
   color: var(--muted);
   font-size: 12px;
@@ -3093,6 +3139,13 @@ textarea.wf-input {
   gap: 8px;
   flex-wrap: wrap;
   font-size: 12px;
+}
+
+/* Past runs: the heading on its own line, then one line per run. */
+.wf-history {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
 }
 
 .wf-requires-title {
@@ -3590,7 +3643,9 @@ textarea.wf-input {
 
 .wf-source-card:hover {
   color: var(--text);
-  border-color: var(--border-strong, var(--blue-l));
+  /* A grey step up, not the selection's blue: a card under the pointer must not
+     look chosen. */
+  border-color: rgba(255, 255, 255, 0.22);
 }
 
 .wf-source-card.active {
@@ -4242,20 +4297,27 @@ textarea.wf-input {
   text-decoration: line-through;
 }
 
-/* A quiet disclosure, not an action: the derived inputs behind it are optional,
-   so it must not compete with Preview steps for attention. */
-.wf-derived-toggle {
-  align-self: flex-start;
-  border: none;
-  background: none;
-  padding: 2px 0;
-  font-weight: 500;
-  color: var(--muted);
-  text-decoration: underline;
-  text-underline-offset: 3px;
+/* The preview's head: what runs, and the arguments behind a quiet disclosure. */
+.wf-preview-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
 }
 
-.wf-derived-toggle:hover {
+.wf-args-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: none;
+  background: none;
+  padding: 0;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--muted);
+}
+
+.wf-args-toggle:hover {
   color: var(--text);
 }
 /* The reassurance the banner's absence cannot give: with the feature off, the

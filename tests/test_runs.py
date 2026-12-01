@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 
 from medmcp import replay, runs
+from medmcp.workflow import Recipe, RecipeStep, WorkflowInput
 
 from ._recipes import McpCallerFactory, neuro_servers, two_step_recipe
 
@@ -268,6 +269,84 @@ def test_an_output_folder_lists_what_the_step_wrote(tmp_path: Path) -> None:
         )
     )
     assert item.files() == [str(new)]
+
+
+def _strip_record(folder: Path, scans: list[Path]) -> runs.RunRecord:
+    """A run whose items skull-strip *scans* into one shared *folder*, steps overlapping."""
+    recipe = Recipe(
+        name="wf",
+        description="d",
+        inputs=[
+            WorkflowInput(name="in_1", example="/x.nii.gz"),
+            WorkflowInput(name="in_2", example="/x", default="{{dir(in_1)}}"),
+        ],
+        steps=[
+            RecipeStep(
+                server="neuro",
+                tool="skull_strip",
+                arguments={"input_path": "{{in_1}}", "output_dir": "{{in_2}}"},
+                produces={},
+            )
+        ],
+    )
+    record = runs.RunRecord(
+        id="r",
+        workflow="wf",
+        steps_per_item=1,
+        items=[runs.ItemRecord(inputs={"in_1": str(scan)}) for scan in scans],
+        recipe=recipe.to_dict(),
+    )
+    for item, scan in zip(record.items, scans, strict=True):
+        item.ok = True
+        # Both steps started before either wrote: their time windows overlap.
+        item.steps.append(
+            runs.StepRecord(
+                1,
+                "neuro",
+                "skull_strip",
+                {"input_path": str(scan), "output_dir": str(folder)},
+                True,
+                started_at="2020-01-01T00:00:00+00:00",
+            )
+        )
+    return record
+
+
+def test_items_writing_into_one_folder_at_once_each_get_their_own_files(tmp_path: Path) -> None:
+    """Rows run side by side into a shared folder: a file is the row's it is named after."""
+    folder = tmp_path / "scans"
+    folder.mkdir()
+    scans = [folder / "scan1.nii.gz", folder / "scan10.nii.gz"]
+    for scan in scans:
+        scan.write_bytes(b"x")
+    for name in ("scan1_brain.nii.gz", "scan1_mask.nii.gz", "scan10_brain.nii.gz"):
+        (folder / name).write_bytes(b"o")
+    record = _strip_record(folder, scans)
+
+    assert record.shared_output_folders() == frozenset({str(folder)})
+    shared = record.shared_output_folders()
+    first, second = (item.files(shared=shared) for item in record.items)
+    assert first == [str(folder / "scan1_brain.nii.gz"), str(folder / "scan1_mask.nii.gz")]
+    assert second == [str(folder / "scan10_brain.nii.gz")]  # scan1 is no prefix of it
+    frames = [f for f in record.frames() if f["type"] == "item_result"]
+    assert [len(f["outputs"]) for f in frames] == [2, 1]
+    full = record.to_dict(full=True)["items"]
+    assert [len(i["outputs"]) for i in full] == [2, 1]
+
+
+def test_a_folder_only_one_item_writes_into_is_not_shared(tmp_path: Path) -> None:
+    """Each row with its own folder: everything written there during the step counts."""
+    a, b = tmp_path / "a", tmp_path / "b"
+    for d in (a, b):
+        d.mkdir()
+    scans = [a / "one.nii.gz", b / "two.nii.gz"]
+    for scan in scans:
+        scan.write_bytes(b"x")
+    (a / "seg.nii.gz").write_bytes(b"o")  # not named after the scan: still this row's
+    record = _strip_record(a, scans[:1])
+    record.items[0].steps[0].arguments["output_dir"] = str(a)
+    assert record.shared_output_folders() == frozenset()
+    assert str(a / "seg.nii.gz") in record.items[0].files()
 
 
 async def test_run_folder_is_a_self_contained_record(

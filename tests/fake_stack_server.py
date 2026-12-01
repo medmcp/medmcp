@@ -6,13 +6,16 @@ hook plus a counter that proves in-process state persists across calls of a
 warm backend), and ``crash`` (kills the process to exercise death/respawn).
 Four more declare a tool effect, one per way of declaring it (see
 ``medmcp.tooleffect``): ``inspect_image``, ``make_mask``, ``erase_file`` and
-``odd_effect``; ``echo`` declares none.
+``odd_effect``; ``echo`` declares none. ``gpu_work`` and ``cpu_work`` declare the
+device they run on (``medmcp.schedule``) and block like a real tool, reporting the
+process they ran in and whether it was started warm.
 """
 
 from __future__ import annotations
 
 import asyncio
 import os
+import time
 
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
@@ -84,6 +87,29 @@ def erase_file(path: str) -> dict[str, str]:
 def odd_effect(path: str) -> dict[str, str]:
     """A ``_meta`` value outside the contract: untagged, the annotation not consulted."""
     return {"path": path}
+
+
+# Tools that declare their device (medmcp.schedule). Plain functions that block, like
+# a stack's real tools: the server answers nothing else while one runs.
+
+
+@mcp.tool(meta={"org.medmcp/device": "gpu"})
+def gpu_work(path: str, seconds: float = 0.0) -> dict[str, object]:
+    """Pretend GPU work on *path*; reports the process and its warm flag."""
+    time.sleep(seconds)
+    return {
+        "out": f"{path}.gpu",
+        "pid": os.getpid(),
+        "warm": os.environ.get("MEDMCP_WARM_WORKERS", ""),
+        "warmups": _warmups,
+    }
+
+
+@mcp.tool(meta={"org.medmcp/device": "cpu"})
+def cpu_work(path: str, seconds: float = 0.0) -> dict[str, object]:
+    """Pretend CPU work on *path*; reports the process."""
+    time.sleep(seconds)
+    return {"out": f"{path}.cpu", "pid": os.getpid()}
 
 
 if __name__ == "__main__":

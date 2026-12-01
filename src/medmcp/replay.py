@@ -205,6 +205,14 @@ def _result_failed(result: mcp_types.CallToolResult) -> bool:
 # ── MCP transport ─────────────────────────────────────────────────────────────
 
 
+def tool_outcome(result: mcp_types.CallToolResult) -> tuple[bool, JsonDict, str | None]:
+    """``(ok, structured_output, error_text)`` for one tool call's result."""
+    structured = extract_structured(result)
+    if _result_failed(result):
+        return False, structured, _result_text(result) or "tool reported failure"
+    return True, structured, None
+
+
 def _server_params(cfg: JsonDict, *, cwd: str | None) -> StdioServerParameters:
     """Build stdio launch parameters from a discovered server config."""
     raw_env = cfg.get("env")
@@ -291,10 +299,7 @@ async def mcp_caller(
                 # result and is handled below; its session stays healthy.)
                 await _evict(server)
                 raise
-            structured = extract_structured(result)
-            if _result_failed(result):
-                return False, structured, _result_text(result) or "tool reported failure"
-            return True, structured, None
+            return tool_outcome(result)
 
         yield _call
 
@@ -603,6 +608,65 @@ def validate(
     return output_collision(recipe, inputs, base=base)
 
 
+def prepare_step(
+    step: workflow.RecipeStep,
+    index: int,
+    bindings: dict[str, Any],
+    *,
+    confine_to: Path | None,
+) -> tuple[JsonDict, StepResult | None]:
+    """Resolve step *index*'s arguments and make its output folders, or refuse it.
+
+    Returns the resolved arguments and ``None`` when the step can be called, or
+    a failed :class:`StepResult` when it must not be: a placeholder no earlier step
+    or input bound, or (with *confine_to*) a path outside the workspace. The one
+    preparation every replay path shares, sequential or scheduled, so a step is
+    run the same way whatever order the steps of a batch are taken in.
+    """
+    args = resolve_arguments(step.arguments, bindings)
+    pending = unresolved_refs(args)
+    outside = paths_outside(args, confine_to) if confine_to is not None else []
+    if pending or outside:
+        error = (
+            f"unresolved placeholders: {', '.join(sorted(pending))}"
+            if pending
+            else f"path outside the workspace: {', '.join(outside)}"
+        )
+        return args, StepResult(
+            index=index, server=step.server, tool=step.tool, arguments=args, ok=False, error=error
+        )
+    ensure_output_folders(step.arguments, args, confine_to=confine_to)
+    return args, None
+
+
+def finish_step(
+    step: workflow.RecipeStep,
+    index: int,
+    args: JsonDict,
+    ok: bool,
+    structured: JsonDict,
+    error: str | None,
+    bindings: dict[str, Any],
+) -> StepResult:
+    """Record step *index*'s outcome, binding what it produced for later steps."""
+    produced: dict[str, str] = {}
+    if ok:
+        for out_key, ref in step.produces.items():
+            if out_key in structured:
+                bindings[ref] = structured[out_key]
+                produced[ref] = str(structured[out_key])
+    return StepResult(
+        index=index,
+        server=step.server,
+        tool=step.tool,
+        arguments=args,
+        ok=ok,
+        output=structured or None,
+        error=error,
+        produced=produced,
+    )
+
+
 async def replay_with_caller(
     recipe: Recipe,
     inputs: dict[str, Any],
@@ -626,33 +690,17 @@ async def replay_with_caller(
     result = ReplayResult()
 
     for index, step in enumerate(recipe.steps, start=1):
-        args = resolve_arguments(step.arguments, bindings)
-        pending = unresolved_refs(args)
-        outside = paths_outside(args, confine_to) if confine_to is not None else []
-        if pending or outside:
-            error = (
-                f"unresolved placeholders: {', '.join(sorted(pending))}"
-                if pending
-                else f"path outside the workspace: {', '.join(outside)}"
-            )
-            step_result = StepResult(
-                index=index,
-                server=step.server,
-                tool=step.tool,
-                arguments=args,
-                ok=False,
-                error=error,
-            )
-            result.steps.append(step_result)
+        args, refused = prepare_step(step, index, bindings, confine_to=confine_to)
+        if refused is not None:
+            result.steps.append(refused)
             result.ok = False
-            result.error = step_result.error
+            result.error = refused.error
             if on_step is not None:
-                await on_step(step_result)
+                await on_step(refused)
             break
 
         if on_step_start is not None:
             await on_step_start(index, step.server, step.tool)
-        ensure_output_folders(step.arguments, args, confine_to=confine_to)
         try:
             ok, structured, error = await caller(step.server, step.tool, args)
         except Exception as exc:
@@ -660,30 +708,14 @@ async def replay_with_caller(
             # crashing the whole replay.
             ok, structured, error = False, {}, str(exc)
 
-        produced: dict[str, str] = {}
-        if ok:
-            for out_key, ref in step.produces.items():
-                if out_key in structured:
-                    bindings[ref] = structured[out_key]
-                    produced[ref] = str(structured[out_key])
-
-        step_result = StepResult(
-            index=index,
-            server=step.server,
-            tool=step.tool,
-            arguments=args,
-            ok=ok,
-            output=structured or None,
-            error=error,
-            produced=produced,
-        )
+        step_result = finish_step(step, index, args, ok, structured, error, bindings)
         result.steps.append(step_result)
         if on_step is not None:
             await on_step(step_result)
 
         if not ok:
             result.ok = False
-            result.error = error or f"step {index} ({step.server}:{step.tool}) failed"
+            result.error = step_result.error or f"step {index} ({step.server}:{step.tool}) failed"
             break
 
     return result
@@ -744,7 +776,12 @@ async def run_batch(
 
     The MCP servers are shared across items for speed, but one that crashes is
     re-spawned for the next item (see :func:`mcp_caller`), so a single failure does
-    not cascade to the rest of the batch. ``on_step_start`` fires as
+    not cascade to the rest of the batch.
+
+    Unless ``MEDMCP_REPLAY_SCHEDULER=0``, the rows are run by :mod:`medmcp.schedule`
+    instead: several at once where the GPU and CPU allow, with each stack's model
+    kept loaded, and the same results. Rows may then finish out of order; a row's
+    own steps never do, and the hooks still name each row by its index. ``on_step_start`` fires as
     ``(item, step_index, server, tool)`` just before a tool is called, so a caller
     can show which step is in flight.
     """
@@ -765,6 +802,22 @@ async def run_batch(
         for item, err in enumerate(pre):
             await _emit(item, ReplayResult(ok=False, error=err))
         return results
+
+    from medmcp import schedule  # imports this module
+
+    if schedule.enabled():
+        return await _run_scheduled(
+            recipe,
+            runs,
+            pre,
+            servers=servers,
+            cwd=cwd,
+            tool_timeout_sec=tool_timeout_sec,
+            on_step=on_step,
+            on_item=on_item,
+            on_step_start=on_step_start,
+            confine_to=confine_to,
+        )
 
     try:
         async with mcp_caller(servers, cwd=cwd, tool_timeout_sec=tool_timeout_sec) as caller:
@@ -796,3 +849,49 @@ async def run_batch(
         for item in range(len(results), len(runs)):
             await _emit(item, ReplayResult(ok=False, error=str(exc)))
     return results
+
+
+async def _run_scheduled(
+    recipe: Recipe,
+    runs: list[dict[str, Any]],
+    pre: list[str | None],
+    *,
+    servers: list[JsonDict],
+    cwd: str | None,
+    tool_timeout_sec: float,
+    on_step: Callable[[int, StepResult], Awaitable[None]] | None,
+    on_item: Callable[[int, ReplayResult], Awaitable[None]] | None,
+    on_step_start: Callable[[int, int, str, str], Awaitable[None]] | None,
+    confine_to: Path | None,
+) -> list[ReplayResult]:
+    """:func:`run_batch` through :mod:`medmcp.schedule`: rows in parallel, models kept loaded."""
+    from medmcp import schedule
+
+    reported: dict[int, ReplayResult] = {}
+
+    async def _item(item: int, res: ReplayResult) -> None:
+        reported[item] = res
+        if on_item is not None:
+            await on_item(item, res)
+
+    try:
+        async with schedule.open_lanes(
+            servers, cwd=cwd, tool_timeout_sec=tool_timeout_sec
+        ) as lanes:
+            return await schedule.run_rows(
+                recipe,
+                runs,
+                pre,
+                lanes=lanes,
+                limits=schedule.Limits.from_env(),
+                confine_to=confine_to,
+                on_step=on_step,
+                on_item=_item,
+                on_step_start=on_step_start,
+            )
+    except ReplayError as exc:
+        # A stack did not start: the rows not yet reported fail with the reason.
+        for item in range(len(runs)):
+            if item not in reported:
+                await _item(item, ReplayResult(ok=False, error=str(exc)))
+        return [reported[i] for i in range(len(runs))]

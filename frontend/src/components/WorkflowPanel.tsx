@@ -142,10 +142,13 @@ type RunState = {
   stepsPerItem: number
   startedAt: number
   lastStepAt: number
-  items: ItemResult[]
+  /** Each item's result once it has one, at the item's own index: items finish out
+   *  of order when the server runs several at once. */
+  items: (ItemResult | undefined)[]
   log: ReplayStepFrame[]
-  /** The tool in flight right now, with when it started. */
-  current: { item: number; index: number; server: string; tool: string; since: number } | null
+  /** The steps in flight right now, with when each started: several when the server
+   *  runs items side by side (a GPU step beside CPU steps of other items). */
+  running: RunningStep[]
   status: RunStatus
   error?: string | null
   finishedAt?: number
@@ -153,13 +156,23 @@ type RunState = {
   attached: boolean
 }
 
-/** Fraction complete: finished items plus the current item's step fraction. */
+type RunningStep = { item: number; index: number; server: string; tool: string; since: number }
+
+/** How many items have a result. */
+function finishedCount(r: RunState): number {
+  return r.items.filter((it) => it !== undefined).length
+}
+
+/** Fraction complete: finished items, plus each unfinished item's share of its steps. */
 function runProgress(r: RunState): number {
   if (r.total === 0) return 0
-  const prevSteps = r.items.reduce((acc, it) => acc + it.steps, 0)
-  const currentFrac =
-    r.stepsPerItem > 0 ? Math.min((r.log.length - prevSteps) / r.stepsPerItem, 1) : 0
-  return (r.items.length + currentFrac) / r.total
+  let partial = 0
+  if (r.stepsPerItem > 0) {
+    for (const s of r.log) {
+      if (r.items[s.item ?? 0] === undefined) partial += 1 / r.stepsPerItem
+    }
+  }
+  return Math.min((finishedCount(r) + partial) / r.total, 1)
 }
 
 function basename(p: string): string {
@@ -503,7 +516,7 @@ function StepRows({
   stepsPerItem,
 }: {
   steps: ReplayStepFrame[]
-  current?: RunState['current']
+  current?: RunningStep | null
   now?: number
   stepsPerItem?: number
 }) {
@@ -569,7 +582,9 @@ function ItemRows({ r, now, root }: { r: RunState; now: number; root: string }) 
     const it = r.items[i]
     // Needed before the skip below, not after: `isCurrent` reads its length.
     const steps = stepsByItem.get(i) ?? NO_STEPS
-    const isCurrent = !it && (r.current?.item === i || (steps.length > 0 && r.status === 'running'))
+    const inFlight = it ? undefined : r.running.find((x) => x.item === i)
+    const isCurrent =
+      !it && (inFlight !== undefined || (steps.length > 0 && r.status === 'running'))
     if (!it && !isCurrent) {
       queued += 1
       continue
@@ -594,15 +609,15 @@ function ItemRows({ r, now, root }: { r: RunState; now: number; root: string }) 
                 : expanded
                   ? ''
                   : firstLine(it.error ?? 'failed')
-              : r.current && r.current.item === i
-                ? `step ${r.current.index} of ${r.stepsPerItem} · ${r.current.tool}`
+              : inFlight
+                ? `step ${inFlight.index} of ${r.stepsPerItem} · ${inFlight.tool}`
                 : 'starting'}
           </span>
         </button>
         {expanded && (
           <StepRows
             steps={steps}
-            current={!it && r.current?.item === i ? r.current : null}
+            current={inFlight ?? null}
             now={now}
             stepsPerItem={r.stepsPerItem}
           />
@@ -862,7 +877,7 @@ export const WorkflowPanel = memo(function WorkflowPanel({
             lastStepAt: startedAt,
             items: [],
             log: [],
-            current: null,
+            running: [],
             status: 'running',
             attached: true,
           })
@@ -871,7 +886,27 @@ export const WorkflowPanel = memo(function WorkflowPanel({
         if (frame.type === 'step_started') {
           const f = frame
           const since = (f.started_at && Date.parse(f.started_at)) || Date.now()
-          setRun((r) => (r ? { ...r, current: { ...f, since }, attached: true } : r))
+          const started: RunningStep = {
+            item: f.item ?? 0,
+            index: f.index,
+            server: f.server,
+            tool: f.tool,
+            since,
+          }
+          setRun((r) =>
+            r
+              ? {
+                  ...r,
+                  running: [
+                    ...r.running.filter(
+                      (x) => x.item !== started.item || x.index !== started.index,
+                    ),
+                    started,
+                  ],
+                  attached: true,
+                }
+              : r,
+          )
           return
         }
         onWorkspaceChanged?.()
@@ -879,21 +914,31 @@ export const WorkflowPanel = memo(function WorkflowPanel({
           const step = frame
           setRun((r) =>
             r
-              ? { ...r, log: [...r.log, step], current: null, lastStepAt: Date.now(), attached: true }
+              ? {
+                  ...r,
+                  log: [...r.log, step],
+                  running: r.running.filter(
+                    (x) => x.item !== (step.item ?? 0) || x.index !== step.index,
+                  ),
+                  lastStepAt: Date.now(),
+                  attached: true,
+                }
               : r,
           )
         } else if (frame.type === 'item_result') {
           const res = frame
           setRun((r) => {
             if (!r) return r
-            const prevSteps = r.items.reduce((acc, it) => acc + it.steps, 0)
+            const at = res.item ?? 0
             const item: ItemResult = {
               ok: res.ok,
               error: res.error,
               outputs: res.outputs,
-              steps: r.log.length - prevSteps,
+              steps: r.log.filter((s) => (s.item ?? 0) === at).length,
             }
-            return { ...r, items: [...r.items, item] }
+            const items = [...r.items]
+            items[at] = item
+            return { ...r, items }
           })
         } else {
           finished = true
@@ -907,7 +952,7 @@ export const WorkflowPanel = memo(function WorkflowPanel({
             }
             return {
               ...r,
-              current: null,
+              running: [],
               status: result.status ?? (result.ok ? 'done' : 'failed'),
               error: result.error,
               finishedAt: (result.finished_at && Date.parse(result.finished_at)) || Date.now(),
@@ -1296,9 +1341,9 @@ export const WorkflowPanel = memo(function WorkflowPanel({
 
   const renderRun = (r: RunState) => {
     const live = r.status === 'running'
-    const succeeded = r.items.filter((it) => it.ok).length
-    const failedRan = r.items.filter((it) => !it.ok).length
-    const notRun = r.total - r.items.length
+    const succeeded = r.items.filter((it) => it?.ok === true).length
+    const failedRan = r.items.filter((it) => it?.ok === false).length
+    const notRun = r.total - finishedCount(r)
     const retryRuns = r.runs.filter((_, i) => !r.items[i]?.ok)
     const duration = (r.finishedAt ?? now) - r.startedAt
     const single = r.total === 1
@@ -1313,7 +1358,7 @@ export const WorkflowPanel = memo(function WorkflowPanel({
               label={
                 single
                   ? `step ${Math.min(r.log.length + 1, r.stepsPerItem)} of ${r.stepsPerItem}`
-                  : `${r.items.length} of ${r.total}`
+                  : `${finishedCount(r)} of ${r.total}`
               }
             />
             <div className="wf-timing">
@@ -1348,7 +1393,7 @@ export const WorkflowPanel = memo(function WorkflowPanel({
           <>
             <StepRows
               steps={r.log}
-              current={live ? r.current : null}
+              current={live ? (r.running[0] ?? null) : null}
               now={now}
               stepsPerItem={r.stepsPerItem}
             />

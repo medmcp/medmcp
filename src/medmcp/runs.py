@@ -181,7 +181,9 @@ class ItemRecord:
         """Every value the item's steps produced, in step order (raw, for chaining)."""
         return [v for s in self.steps for v in s.produced.values()]
 
-    def files(self, *, limit: int = OUTPUT_FILES_LIMIT) -> list[str]:
+    def files(
+        self, *, limit: int = OUTPUT_FILES_LIMIT, shared: frozenset[str] = frozenset()
+    ) -> list[str]:
         """The output *files* the item left behind — what a person wants to open.
 
         A tool's structured result names more than its outputs: it echoes its
@@ -191,7 +193,12 @@ class ItemRecord:
         ``output_path`` the caller chose is the output, whether or not the tool
         echoes it. Only files that exist count; a prefix expands to the files it
         names, and an output folder to the files that appeared in it during the
-        step.
+        step. In a folder several items write into (*shared*, see
+        :meth:`RunRecord.shared_output_folders`), items may run at the same time, so
+        "appeared during the step" is not enough: there a file is this item's only
+        when its name starts with the name of something the item read or produced
+        (``scan1_brain.nii.gz`` is ``scan1.nii.gz``'s), as imaging tools name their
+        outputs.
         """
         out: list[str] = []
         seen: set[str] = set()
@@ -219,11 +226,23 @@ class ItemRecord:
             for value in candidates:
                 if written.get(value) == "dir":
                     found = _files_written_in(value, since=step.started_at)
+                    if str(Path(value)) in shared:
+                        own_inputs = set(self.read_files())
+                        found = [
+                            f
+                            for f in found
+                            if f not in own_inputs and _named_after(f, self._stems())
+                        ]
                 else:
                     found = _files_for(value)
                 if _add(found):
                     return out
         return out
+
+    def _stems(self) -> set[str]:
+        """The bare names of what this item read and produced (``scan1`` for ``scan1.nii.gz``)."""
+        values = [*self.read_files(), *(v for s in self.steps for v in s.produced.values())]
+        return {_stem(Path(v).name) for v in values if v} - {""}
 
     def read_files(self) -> list[str]:
         """The files and folders the item read: its bound inputs and constant paths.
@@ -244,7 +263,7 @@ class ItemRecord:
                             out.append(text)
         return out
 
-    def to_dict(self, *, full: bool = False) -> JsonDict:
+    def to_dict(self, *, full: bool = False, shared: frozenset[str] = frozenset()) -> JsonDict:
         """Plain-dict form: the index entry, or with ``full`` the run-folder record."""
         out: JsonDict = {
             "inputs": self.inputs,
@@ -255,7 +274,7 @@ class ItemRecord:
         if self.label:
             out["label"] = self.label
         if full:
-            out["outputs"] = self.files()
+            out["outputs"] = self.files(shared=shared)
             out["input_files"] = self.input_files
             out["output_files"] = self.output_files
         return out
@@ -326,9 +345,10 @@ class RunRecord:
         it adds the recipe, the environment, the manifest reference, the
         confirmation, and per item the checksums and each step's result.
         """
+        shared = self.shared_output_folders() if full else frozenset[str]()
         out: JsonDict = {
             **self.summary(),
-            "items": [i.to_dict(full=full) for i in self.items],
+            "items": [i.to_dict(full=full, shared=shared) for i in self.items],
         }
         if full:
             out["record_version"] = RECORD_VERSION
@@ -359,6 +379,31 @@ class RunRecord:
             output_root=str(data.get("output_root", "")),
         )
 
+    def shared_output_folders(self) -> frozenset[str]:
+        """The output folders more than one item writes into.
+
+        Read from the recipe and every item's inputs, so it is known before the
+        items run (they may run side by side, see :mod:`medmcp.schedule`), and from
+        the steps that did run. A folder only one item writes into is that item's.
+        """
+        recipe = Recipe.from_dict(self.recipe) if self.recipe else None
+        writers: dict[str, set[int]] = {}
+        for index, item in enumerate(self.items):
+            planned: list[JsonDict] = []
+            if recipe is not None:
+                bindings = replay.apply_input_defaults(recipe, item.inputs)
+                planned = [replay.resolve_arguments(s.arguments, bindings) for s in recipe.steps]
+            for arguments in [*planned, *(s.arguments for s in item.steps)]:
+                for key, value in arguments.items():
+                    if pathcheck.classify_role(key) != "output":
+                        continue
+                    if workflow.output_kind(key) != "dir":
+                        continue
+                    for text in _string_values(value):
+                        if text and not replay.unresolved_refs(text):
+                            writers.setdefault(str(Path(text)), set()).add(index)
+        return frozenset(folder for folder, items in writers.items() if len(items) > 1)
+
     def frames(self) -> list[JsonDict]:
         """The streaming frames a client attached from the start would have seen.
 
@@ -378,23 +423,25 @@ class RunRecord:
                 "labels": [i.label for i in self.items],
             }
         ]
+        shared = self.shared_output_folders()
         for index, item in enumerate(self.items):
             for step in item.steps:
                 out.append(step_frame(index, step))
             if item.ok is not None:
-                out.append(item_frame(index, item))
+                out.append(item_frame(index, item, shared))
         if self.finished:
             out.append(self.result_frame())
         return out
 
     def result_frame(self) -> JsonDict:
         """The terminal frame (``ok`` only for a run where every item succeeded)."""
+        shared = self.shared_output_folders()
         return {
             "type": "result",
             "status": self.status,
             "ok": self.status == "done",
             "error": self.error,
-            "outputs": [v for i in self.items for v in i.files()],
+            "outputs": [v for i in self.items for v in i.files(shared=shared)],
             "finished_at": self.finished_at,
         }
 
@@ -408,6 +455,26 @@ def _string_values(value: object) -> list[str]:
     if isinstance(value, list):
         return [s for v in cast("list[Any]", value) for s in _string_values(v)]
     return []
+
+
+_DOUBLE_SUFFIXES = (".nii.gz", ".tar.gz")
+
+
+def _stem(name: str) -> str:
+    """A file name without its extension (both parts of ``.nii.gz``)."""
+    for suffix in _DOUBLE_SUFFIXES:
+        if name.endswith(suffix):
+            return name[: -len(suffix)]
+    return Path(name).stem
+
+
+def _named_after(path: str, stems: set[str]) -> bool:
+    """Whether *path*'s name is one of *stems* or starts with one and a separator."""
+    name = Path(path).name
+    return any(
+        name.startswith(stem) and (len(name) == len(stem) or name[len(stem)] in "_-.")
+        for stem in stems
+    )
 
 
 def _files_for(value: str) -> list[str]:
@@ -461,14 +528,14 @@ def step_frame(item: int, step: StepRecord) -> JsonDict:
     }
 
 
-def item_frame(index: int, item: ItemRecord) -> JsonDict:
-    """The ``item_result`` frame for a finished item."""
+def item_frame(index: int, item: ItemRecord, shared: frozenset[str] = frozenset()) -> JsonDict:
+    """The ``item_result`` frame for a finished item (*shared*: see :meth:`ItemRecord.files`)."""
     return {
         "type": "item_result",
         "item": index,
         "ok": bool(item.ok),
         "error": item.error,
-        "outputs": item.files(),
+        "outputs": item.files(shared=shared),
     }
 
 
@@ -616,10 +683,13 @@ class _LiveRun:
     task: asyncio.Task[None]
     frames: list[Frame] = field(default_factory=list[Frame])
     subscribers: set[asyncio.Queue[Frame]] = field(default_factory=set["asyncio.Queue[Frame]"])
-    # The step currently being executed, if any: (item, index, server, tool,
-    # started_at) — the time travels with it so a late attach shows the real
-    # elapsed time of the step, not the time since attaching.
-    current: tuple[int, int, str, str, str] | None = None
+    # The steps being executed, by (item, index): (item, index, server, tool,
+    # started_at) — the time travels with each so a late attach shows the real
+    # elapsed time of the step, not the time since attaching. Several at once when
+    # the scheduler runs rows side by side (see medmcp.schedule).
+    running: dict[tuple[int, int], tuple[int, int, str, str, str]] = field(
+        default_factory=dict[tuple[int, int], tuple[int, int, str, str, str]]
+    )
 
 
 class RunManager:
@@ -776,11 +846,12 @@ class RunManager:
     async def _checksum_item(self, record: RunRecord, index: int) -> None:
         """Hash what item *index* read and wrote, off the event loop."""
         entry = record.items[index]
+        shared = record.shared_output_folders()
 
         def _work() -> tuple[list[JsonDict], list[JsonDict]]:
             return (
                 [runrecord.checksum(p) for p in entry.read_files()],
-                [runrecord.checksum(p) for p in entry.files()],
+                [runrecord.checksum(p) for p in entry.files(shared=shared)],
             )
 
         try:
@@ -808,12 +879,12 @@ class RunManager:
         hashing: list[asyncio.Task[None]] = []
 
         async def _on_step_start(item: int, index: int, server: str, tool: str) -> None:
-            live.current = (item, index, server, tool, _now_iso())
-            self._broadcast(live, _step_started_frame(*live.current))
+            live.running[(item, index)] = (item, index, server, tool, _now_iso())
+            self._broadcast(live, _step_started_frame(*live.running[(item, index)]))
 
         async def _on_step(item: int, sr: replay.StepResult) -> None:
-            started = live.current[4] if live.current is not None else ""
-            live.current = None
+            began = live.running.pop((item, sr.index), None)
+            started = began[4] if began is not None else ""
             step = StepRecord(
                 index=sr.index,
                 server=sr.server,
@@ -836,7 +907,7 @@ class RunManager:
             entry.error = res.error
             self._save(record)
             self._save_folder(record)
-            self._broadcast(live, item_frame(item, entry))
+            self._broadcast(live, item_frame(item, entry, record.shared_output_folders()))
             if entry.steps:
                 hashing.append(asyncio.create_task(self._checksum_item(record, item)))
 
@@ -874,7 +945,7 @@ class RunManager:
             record.status = "failed"
             record.error = f"engine error: {exc}"
         finally:
-            live.current = None
+            live.running.clear()
             record.finished_at = _now_iso()
             self._save(record)
             self._save_folder(record)
@@ -948,8 +1019,7 @@ class RunManager:
             queue: asyncio.Queue[Frame] = asyncio.Queue()
             live.subscribers.add(queue)
             frames = list(live.frames)
-            if live.current is not None:
-                frames.append(_step_started_frame(*live.current))
+            frames.extend(_step_started_frame(*began) for began in live.running.values())
             return frames, queue
         record = load_run(run_id, root=self._root)
         if record is None:

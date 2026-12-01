@@ -170,6 +170,14 @@ services:
       # A stack call still running after this many seconds continues in the
       # background as a task (needs the stack pool). Empty = 20, 0 = off.
       MEDMCP_TASK_AFTER_SEC: "${MEDMCP_TASK_AFTER_SEC:-}"
+      # Workflow runs over many rows (medmcp.schedule): rows run side by side where
+      # the GPU and CPU allow, each stack's model kept loaded. 0 = one row after the
+      # other; the slots and the rows in flight at once default to 1 GPU step, 2 CPU
+      # steps and twice their sum.
+      MEDMCP_REPLAY_SCHEDULER: "${MEDMCP_REPLAY_SCHEDULER:-}"
+      MEDMCP_REPLAY_GPU_SLOTS: "${MEDMCP_REPLAY_GPU_SLOTS:-}"
+      MEDMCP_REPLAY_CPU_SLOTS: "${MEDMCP_REPLAY_CPU_SLOTS:-}"
+      MEDMCP_REPLAY_WINDOW: "${MEDMCP_REPLAY_WINDOW:-}"
       # Tool-call repair shim between vibe and Ollama. On by default: without it
       # Ollama's Glimmer parser silently drops roughly half of all tool-using
       # turns, and the failure is invisible — no error, just a chat that never

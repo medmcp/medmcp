@@ -194,7 +194,7 @@ export function UpdateWindow({ open, onClose, state, onDismiss }: UpdateWindowPr
                 </div>
               )}
               <div className="modal-actions">
-                <button className="btn-plain" onClick={dismiss}>
+                <button className="btn-quiet" onClick={dismiss}>
                   Later
                 </button>
                 {state.can_apply && (
@@ -218,7 +218,7 @@ export function UpdateWindow({ open, onClose, state, onDismiss }: UpdateWindowPr
                 If the new release does not start, the previous one is put back automatically.
               </p>
               <div className="modal-actions">
-                <button className="btn-plain" onClick={() => setMode('info')}>
+                <button className="btn-quiet" onClick={() => setMode('info')}>
                   Back
                 </button>
                 <button className="btn-primary" onClick={start}>
@@ -252,7 +252,7 @@ export function UpdateWindow({ open, onClose, state, onDismiss }: UpdateWindowPr
               <p className="upwin-muted">Nothing was changed. To update from the host instead:</p>
               {commands && <pre className="upwin-cmd">{commands.update}</pre>}
               <div className="modal-actions">
-                <button className="btn-plain" onClick={close}>
+                <button className="btn-quiet" onClick={close}>
                   Close
                 </button>
               </div>
@@ -273,7 +273,7 @@ export function UpdateWindow({ open, onClose, state, onDismiss }: UpdateWindowPr
               <p className="upwin-muted">To return to the previous release:</p>
               {commands && <pre className="upwin-cmd">{commands.rollback}</pre>}
               <div className="modal-actions">
-                <button className="btn-plain" onClick={() => location.reload()}>
+                <button className="btn-quiet" onClick={() => location.reload()}>
                   Reload
                 </button>
               </div>

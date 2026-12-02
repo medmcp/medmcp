@@ -208,15 +208,6 @@ export function StackMarketplace({ open, onClose }: StackMarketplaceProps) {
     return () => window.clearTimeout(t)
   }, [notice])
 
-  useEffect(() => {
-    if (!open) return
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose()
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [open, onClose])
-
   // Catalogue entries and installed stacks are two partial views of the same
   // thing, so merge them by name: a stack can be in the catalogue, installed, or
   // both, and an installed one that no catalogue lists must still be manageable.
@@ -477,7 +468,7 @@ export function StackMarketplace({ open, onClose }: StackMarketplaceProps) {
               Running in the background: <strong>{job.stack}</strong> {job.name || job.tool}
               {job.started_at ? ` · since ${new Date(job.started_at).toLocaleString()}` : ''}
             </span>
-            <button className="btn-text" onClick={() => void onStopJob(job)}>
+            <button className="btn-quiet" onClick={() => void onStopJob(job)}>
               Stop
             </button>
           </div>
@@ -505,7 +496,7 @@ export function StackMarketplace({ open, onClose }: StackMarketplaceProps) {
                       {i.network && <span className="stack-badge egress">internet</span>}
                       {i.installed && (
                         <span className={`market-state${i.active ? ' on' : ''}`}>
-                          {i.active ? 'enabled' : 'disabled'}
+                          {i.active ? 'Enabled' : 'Disabled'}
                         </span>
                       )}
                     </div>
@@ -543,7 +534,7 @@ export function StackMarketplace({ open, onClose }: StackMarketplaceProps) {
                           />
                           {containerNames.has(i.name) && (
                             <button
-                              className="btn-plain stack-uninstall"
+                              className="btn-quiet stack-uninstall"
                               disabled={busy}
                               onClick={() => remove(i.name)}
                             >
@@ -627,7 +618,7 @@ export function StackMarketplace({ open, onClose }: StackMarketplaceProps) {
                 installed.
               </p>
               <div className="modal-actions">
-                <button className="btn-text" onClick={() => setConsent(null)}>
+                <button className="btn-quiet" onClick={() => setConsent(null)}>
                   Cancel
                 </button>
                 <button

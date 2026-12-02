@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import json
 import tomllib
-from collections.abc import Iterable, Iterator
+from collections.abc import AsyncGenerator, Iterable, Iterator, Sequence
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import patch
@@ -12,7 +13,7 @@ from unittest.mock import patch
 import pytest
 from fastapi.testclient import TestClient
 
-from medmcp import access, provenance, server, settings
+from medmcp import access, provenance, replay, schedule, server, settings
 
 JsonDict = dict[str, Any]
 
@@ -80,6 +81,43 @@ def _isolate_stacks_d(  # pyright: ignore[reportUnusedFunction]  # autouse fixtu
     ):
         yield
     clear_cache()
+
+
+_REAL_MCP_CALLER = replay.mcp_caller
+_REAL_OPEN_LANES = schedule.open_lanes
+
+
+@pytest.fixture(autouse=True)
+def _schedule_over_test_callers(  # pyright: ignore[reportUnusedFunction]  # autouse fixture
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Drive the batch scheduler through whatever a test put in place of ``mcp_caller``.
+
+    Tests fake the stacks by patching :func:`medmcp.replay.mcp_caller`; a scheduled
+    batch opens lanes instead. With a fake in place, the lanes are that fake
+    (:class:`medmcp.schedule.CallerLanes`), so the same tests exercise the scheduler's
+    order and limits; without one, real lanes are opened as in production.
+    """
+
+    @asynccontextmanager
+    async def open_lanes(
+        servers: Sequence[JsonDict],
+        *,
+        cwd: str | None = None,
+        tool_timeout_sec: float = replay.DEFAULT_TOOL_TIMEOUT_SEC,
+    ) -> AsyncGenerator[schedule.LaneCaller]:
+        if replay.mcp_caller is _REAL_MCP_CALLER:
+            async with _REAL_OPEN_LANES(
+                servers, cwd=cwd, tool_timeout_sec=tool_timeout_sec
+            ) as lanes:
+                yield lanes
+            return
+        async with replay.mcp_caller(
+            list(servers), cwd=cwd, tool_timeout_sec=tool_timeout_sec
+        ) as caller:
+            yield schedule.CallerLanes(caller, servers)
+
+    monkeypatch.setattr(schedule, "open_lanes", open_lanes)
 
 
 @pytest.fixture(autouse=True)

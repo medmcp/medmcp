@@ -8,7 +8,25 @@ Notable, user-visible changes to MedMCP. Format follows
 
 ### Added
 
+- Icon-only buttons show their name on hover and on keyboard focus.
 - Tool stacks: stack-level dependencies (`dependencies` field in the `org.medmcp.stack` image label or catalog) are auto-installed and enabled alongside dependent stacks, shown as `Requires: …` on stack cards, and guarded against circular dependencies, accidental disabling (with a confirmation to toggle off dependent stacks), and uninstalling while a dependent stack is installed.
+
+### Changed
+
+- Buttons: secondary actions (Manage…, Download, Uninstall, Rename, Export, Cancel) are drawn as outlined buttons instead of bare text, and the filled buttons and switches no longer glow.
+- Text: selects, placeholders, the model name, workflow names and the version are set in the interface font; monospace is kept for paths, image references and code.
+- Interface: corners, distances, control heights and text sizes follow one set of shared values (buttons, fields and selects are 28 px, compact controls 24 px; whole-pixel text sizes).
+- Settings: one flat list grouped by space, without the divider, the indent and the coloured headings; the everyday settings carry no heading.
+- Files and chats: the open file is marked by a bold name and a blue icon, the open chat by its tint and tag; the blue bar at the row's left edge is gone.
+- Badges are written in sentence case ("Enabled", "Open").
+- Workflows: importing a shared workflow has its own icon, no longer the one for uploading files.
+
+### Fixed
+
+- Viewer: the crosshair stays visible at any window size (1.5 px on screen); before, it vanished from some panes when the viewer was small.
+- Windows: Escape closes every window, the settings drawer and every dialog, one layer at a time; before, it closed only Tool stacks and Help, and took the window under a confirmation along.
+- Workflows: the run editor's source choices stack in a narrow panel instead of wrapping two and one with a cut-off hint.
+- A display error shows a message with a Reload button instead of an empty page.
 
 ## 0.9.1 — 2026-11-30
 

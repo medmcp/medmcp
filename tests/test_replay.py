@@ -359,8 +359,16 @@ async def test_run_batch_isolates_validation_failure(monkeypatch: pytest.MonkeyP
     assert results[1].steps == []  # never ran a step
 
 
-async def test_run_batch_streams_item_indexed_callbacks(monkeypatch: pytest.MonkeyPatch) -> None:
-    """on_step / on_item fire tagged with the item's index in runs."""
+@pytest.mark.parametrize("scheduled", [True, False])
+async def test_run_batch_streams_item_indexed_callbacks(
+    monkeypatch: pytest.MonkeyPatch, scheduled: bool
+) -> None:
+    """on_step / on_item fire tagged with the item's index in runs; a row's steps in order.
+
+    Sequentially the rows also come one after the other; scheduled they may interleave.
+    """
+    if not scheduled:
+        monkeypatch.setenv("MEDMCP_REPLAY_SCHEDULER", "0")
     spawns = [0]
 
     async def caller(server: str, tool: str, args: JsonDict) -> tuple[bool, JsonDict, str | None]:
@@ -382,8 +390,13 @@ async def test_run_batch_streams_item_indexed_callbacks(monkeypatch: pytest.Monk
         two_step_recipe(), runs, servers=neuro_servers(), on_step=on_step, on_item=on_item
     )
 
-    assert steps == [(0, 1), (0, 2), (1, 1), (1, 2)]
-    assert items == [0, 1]
+    assert sorted(steps) == [(0, 1), (0, 2), (1, 1), (1, 2)]
+    for item in (0, 1):
+        assert [i for it, i in steps if it == item] == [1, 2]
+    assert sorted(items) == [0, 1]
+    if not scheduled:
+        assert steps == [(0, 1), (0, 2), (1, 1), (1, 2)]
+        assert items == [0, 1]
 
 
 async def test_mcp_caller_respawns_after_transport_crash(monkeypatch: pytest.MonkeyPatch) -> None:

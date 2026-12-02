@@ -1,10 +1,14 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useConfirm } from '../confirm'
+import { usePathCompletions } from '../pathCompletion'
+import type { Completion, CompletionKind } from '../pathCompletion'
+import { CompletionList } from './PathCompletion'
 import type { ReactNode } from 'react'
 import {
   batchFromPlan,
   deleteWorkflow,
   distillSession,
+  downloadRunExport,
   exportWorkflow,
   fetchRuns,
   fetchWorkflowDetail,
@@ -39,7 +43,7 @@ import {
   RefreshIcon,
   StopSquareIcon,
   TableIcon,
-  UploadIcon,
+  FileImportIcon,
   XIcon,
 } from './icons'
 
@@ -71,31 +75,35 @@ type Mode =
     }
 
 /** Where a run's inputs come from: files picked by hand (the default, prefilled
- *  from the explorer selection), a cohort plan (one row per subject, files found
- *  by name), or a selection (one row per series the cohort tools selected). They
- *  are different jobs, so only the chosen editor is shown. */
-type RunSource = 'files' | 'plan' | 'selection'
+ *  from the explorer selection), or a table a cohort tool wrote. Which kind of
+ *  table it is (a batch plan or a selection of scans) the server reads from the
+ *  file, so the person never has to say. */
+type RunSource = 'files' | 'table'
 
-/** What a manifest source asks for and says, by source. */
-const MANIFEST_TEXT: Record<
-  Exclude<RunSource, 'files'>,
-  { placeholder: string; point: string; loaded: string; load: string; other: string }
-> = {
+/** The two kinds of cohort table, as the server reports them on loading one. */
+type TableKind = 'plan' | 'selection'
+
+/** What the table source says before a table is loaded. */
+const TABLE_TEXT = {
+  placeholder: '…/batch_plan.csv or …_confirmed.csv',
+  point:
+    'Point at the table a cohort tool wrote (a batch plan, or a selection of scans): click the field, then the file in the explorer, or drag it in.',
+  load: 'Load table',
+  other: 'Load a different table',
+}
+
+/** What the table source says once a table is loaded, by its kind. */
+const TABLE_KIND_TEXT: Record<TableKind, { loaded: string; ask: string; fix: string }> = {
   plan: {
-    placeholder: '…/batch_plan.csv',
-    point:
-      'Point at the batch plan (CSV) a stack wrote: click the field, then the file in the explorer, or drag it in.',
-    loaded: 'One row per cohort item, as resolved by the plan. Fix a path here if one is wrong.',
-    load: 'Load plan',
-    other: 'Load a different plan',
+    loaded: 'One row per subject, files found by the batch plan. Fix a path here if one is wrong.',
+    ask: 'Say which column of the plan each input is:',
+    fix: 'plan',
   },
   selection: {
-    placeholder: '…/selection_confirmed.csv',
-    point:
-      'Point at a confirmed selection (…_confirmed.csv; a workflow that reads one scan also takes a plain selection): click the field, then the file in the explorer, or drag it in.',
-    loaded: 'One row per selected scan, or per subject and session when the workflow reads several scans.',
-    load: 'Load selection',
-    other: 'Load a different selection',
+    loaded:
+      'One row per selected scan, or per subject and session when the workflow reads several scans.',
+    ask: 'This workflow reads several scans. Say which selected series each one is:',
+    fix: 'selection',
   },
 }
 
@@ -116,16 +124,10 @@ function confirmationLine(c: SelectionConfirmation): string {
 const SOURCES: { value: RunSource; icon: ReactNode; title: string; hint: string }[] = [
   { value: 'files', icon: <FileIcon />, title: 'Files', hint: 'Pick scans by hand' },
   {
-    value: 'plan',
+    value: 'table',
     icon: <TableIcon />,
-    title: 'Cohort plan',
-    hint: 'One row per subject',
-  },
-  {
-    value: 'selection',
-    icon: <TableIcon />,
-    title: 'Selection',
-    hint: 'The scans you selected',
+    title: 'From a table',
+    hint: 'A plan or selection',
   },
 ]
 
@@ -140,10 +142,13 @@ type RunState = {
   stepsPerItem: number
   startedAt: number
   lastStepAt: number
-  items: ItemResult[]
+  /** Each item's result once it has one, at the item's own index: items finish out
+   *  of order when the server runs several at once. */
+  items: (ItemResult | undefined)[]
   log: ReplayStepFrame[]
-  /** The tool in flight right now, with when it started. */
-  current: { item: number; index: number; server: string; tool: string; since: number } | null
+  /** The steps in flight right now, with when each started: several when the server
+   *  runs items side by side (a GPU step beside CPU steps of other items). */
+  running: RunningStep[]
   status: RunStatus
   error?: string | null
   finishedAt?: number
@@ -151,13 +156,23 @@ type RunState = {
   attached: boolean
 }
 
-/** Fraction complete: finished items plus the current item's step fraction. */
+type RunningStep = { item: number; index: number; server: string; tool: string; since: number }
+
+/** How many items have a result. */
+function finishedCount(r: RunState): number {
+  return r.items.filter((it) => it !== undefined).length
+}
+
+/** Fraction complete: finished items, plus each unfinished item's share of its steps. */
 function runProgress(r: RunState): number {
   if (r.total === 0) return 0
-  const prevSteps = r.items.reduce((acc, it) => acc + it.steps, 0)
-  const currentFrac =
-    r.stepsPerItem > 0 ? Math.min((r.log.length - prevSteps) / r.stepsPerItem, 1) : 0
-  return (r.items.length + currentFrac) / r.total
+  let partial = 0
+  if (r.stepsPerItem > 0) {
+    for (const s of r.log) {
+      if (r.items[s.item ?? 0] === undefined) partial += 1 / r.stepsPerItem
+    }
+  }
+  return Math.min((finishedCount(r) + partial) / r.total, 1)
 }
 
 function basename(p: string): string {
@@ -278,38 +293,133 @@ function PathCell({
   placeholder,
   onChange,
   onFocus,
+  onCommit,
+  complete = 'any',
   className = 'wf-batch-cell',
 }: {
   value: string
   placeholder: string
   onChange: (v: string) => void
   onFocus?: () => void
+  /** Called with the value once it is settled: on blur, on Enter, on a drop. */
+  onCommit?: (v: string) => void
+  /** What the completion list offers: any entry, folders, or cohort tables. */
+  complete?: CompletionKind
   className?: string
 }) {
   const [dropReady, setDropReady] = useState(false)
+  // The field's rectangle while the completion list may show (null = closed).
+  const [anchor, setAnchor] = useState<DOMRect | null>(null)
+  const [highlight, setHighlight] = useState(-1)
+  const listId = useId()
+  const items = usePathCompletions(value, complete, anchor !== null)
+  const shown = anchor !== null && items.length > 0
+  const active = highlight < items.length ? highlight : -1
+
+  const open = (el: HTMLInputElement) => setAnchor(el.getBoundingClientRect())
+  const close = () => {
+    setAnchor(null)
+    setHighlight(-1)
+  }
+  /** Take a completion: a folder is entered (its entries come next), a file ends it. */
+  const pick = (c: Completion) => {
+    setHighlight(-1)
+    if (c.dir) {
+      onChange(`${c.path}/`)
+      return
+    }
+    onChange(c.path)
+    close()
+    onCommit?.(c.path)
+  }
+
   return (
-    <input
-      className={dropReady ? `${className} drop-ready` : className}
-      value={value}
-      placeholder={placeholder}
-      onFocus={onFocus}
-      onChange={(e) => onChange(e.target.value)}
-      onDragOver={(e) => {
-        if (e.dataTransfer.types.includes(DRAG_PATH_MIME) || getDraggedFilePath() !== null) {
-          e.preventDefault()
-          setDropReady(true)
-        }
-      }}
-      onDragLeave={() => setDropReady(false)}
-      onDrop={(e) => {
-        const path = e.dataTransfer.getData(DRAG_PATH_MIME) || getDraggedFilePath()
-        if (path) {
-          e.preventDefault()
-          onChange(path)
-        }
-        setDropReady(false)
-      }}
-    />
+    <>
+      <input
+        className={dropReady ? `${className} drop-ready` : className}
+        value={value}
+        placeholder={placeholder}
+        autoComplete="off"
+        spellCheck={false}
+        role="combobox"
+        aria-autocomplete="list"
+        aria-expanded={shown}
+        aria-controls={shown ? listId : undefined}
+        aria-activedescendant={shown && active >= 0 ? `${listId}-${active}` : undefined}
+        onFocus={(e) => {
+          open(e.currentTarget)
+          onFocus?.()
+        }}
+        onChange={(e) => {
+          open(e.currentTarget)
+          setHighlight(-1)
+          onChange(e.target.value)
+        }}
+        onBlur={(e) => {
+          close()
+          onCommit?.(e.target.value)
+        }}
+        onKeyDown={(e) => {
+          if (shown) {
+            if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+              e.preventDefault()
+              // Down from the field goes to the first entry; up from the first, back to the field.
+              setHighlight(
+                e.key === 'ArrowDown'
+                  ? Math.min(active + 1, items.length - 1)
+                  : Math.max(active - 1, -1),
+              )
+              return
+            }
+            if ((e.key === 'Enter' || e.key === 'Tab') && active >= 0) {
+              // Enter takes the highlighted entry; it must not submit the form and start a run.
+              e.preventDefault()
+              pick(items[active])
+              return
+            }
+            if (e.key === 'Escape') {
+              // Close the list only, not the window or panel around the field.
+              e.preventDefault()
+              e.stopPropagation()
+              close()
+              return
+            }
+          }
+          if (onCommit && e.key === 'Enter') {
+            // Enter settles the field; it must not submit the form and start a run.
+            e.preventDefault()
+            close()
+            onCommit(e.currentTarget.value)
+          }
+        }}
+        onDragOver={(e) => {
+          if (e.dataTransfer.types.includes(DRAG_PATH_MIME) || getDraggedFilePath() !== null) {
+            e.preventDefault()
+            setDropReady(true)
+          }
+        }}
+        onDragLeave={() => setDropReady(false)}
+        onDrop={(e) => {
+          const path = e.dataTransfer.getData(DRAG_PATH_MIME) || getDraggedFilePath()
+          if (path) {
+            e.preventDefault()
+            onChange(path)
+            onCommit?.(path)
+          }
+          setDropReady(false)
+        }}
+      />
+      {shown && (
+        <CompletionList
+          id={listId}
+          anchor={anchor}
+          items={items}
+          active={active}
+          onPick={pick}
+          onHover={setHighlight}
+        />
+      )}
+    </>
   )
 }
 
@@ -368,6 +478,36 @@ function StepList({ steps }: { steps: { server: string; tool: string }[] }) {
   )
 }
 
+/** Where a run's results are saved: one line, the same for every source; until
+ *  a folder is given, the placeholder says where they go by default. */
+function ResultsRow({
+  value,
+  placeholder,
+  onChange,
+  onCommit,
+}: {
+  value: string
+  placeholder: string
+  onChange: (v: string) => void
+  onCommit?: (v: string) => void
+}) {
+  return (
+    <label className="wf-input-row">
+      <span className="wf-input-label">
+        <span className="wf-input-desc">Save results to</span>
+      </span>
+      <PathCell
+        className="wf-input"
+        value={value}
+        placeholder={placeholder}
+        onChange={onChange}
+        onCommit={onCommit}
+        complete="folder"
+      />
+    </label>
+  )
+}
+
 /** The steps of one item, one line each: tick, tool, how long. */
 function StepRows({
   steps,
@@ -376,7 +516,7 @@ function StepRows({
   stepsPerItem,
 }: {
   steps: ReplayStepFrame[]
-  current?: RunState['current']
+  current?: RunningStep | null
   now?: number
   stepsPerItem?: number
 }) {
@@ -442,7 +582,9 @@ function ItemRows({ r, now, root }: { r: RunState; now: number; root: string }) 
     const it = r.items[i]
     // Needed before the skip below, not after: `isCurrent` reads its length.
     const steps = stepsByItem.get(i) ?? NO_STEPS
-    const isCurrent = !it && (r.current?.item === i || (steps.length > 0 && r.status === 'running'))
+    const inFlight = it ? undefined : r.running.find((x) => x.item === i)
+    const isCurrent =
+      !it && (inFlight !== undefined || (steps.length > 0 && r.status === 'running'))
     if (!it && !isCurrent) {
       queued += 1
       continue
@@ -467,15 +609,15 @@ function ItemRows({ r, now, root }: { r: RunState; now: number; root: string }) 
                 : expanded
                   ? ''
                   : firstLine(it.error ?? 'failed')
-              : r.current && r.current.item === i
-                ? `step ${r.current.index} of ${r.stepsPerItem} · ${r.current.tool}`
+              : inFlight
+                ? `step ${inFlight.index} of ${r.stepsPerItem} · ${inFlight.tool}`
                 : 'starting'}
           </span>
         </button>
         {expanded && (
           <StepRows
             steps={steps}
-            current={!it && r.current?.item === i ? r.current : null}
+            current={inFlight ?? null}
             now={now}
             stepsPerItem={r.stepsPerItem}
           />
@@ -508,8 +650,8 @@ function shortDate(iso: string): string {
   })
 }
 
-/** The workflow's past runs, newest first: open one to see its items again, or
- *  download its record (everything the run did, as one JSON file, or a report). */
+/** The workflow's past runs, newest first, one line each: open one to see its
+ *  items again (and, there, to download its report and record). */
 function RunHistory({
   name,
   refresh,
@@ -534,35 +676,26 @@ function RunHistory({
   }, [name, refresh])
   if (runs.length === 0) return null
   return (
-    <div className="wf-requires">
+    <div className="wf-history">
       <span className="wf-requires-title">Past runs</span>
       <div className="wf-itemrows">
         {runs.map((r) => {
           const dot = r.status === 'done' ? 'ok' : r.status === 'running' ? 'busy' : 'fail'
           return (
-            <div key={r.id} className="wf-itemrow-wrap">
-              <button type="button" className={`wf-itemrow ${dot}`} onClick={() => onOpen(r.id)}>
-                <span className={`status-dot ${dot}`} />
-                <span className="wf-itemrow-label">{shortDate(r.started_at)}</span>
-                <span className="wf-recent-muted wf-itemrow-note">
-                  {r.succeeded} of {r.total} done
-                  {r.failed > 0 ? ` · ${r.failed} failed` : ''}
-                  {r.status === 'cancelled' ? ' · stopped' : ''}
-                </span>
-              </button>
-              <span className="wf-actions-secondary">
-                <a className="btn-text" href={`/api/runs/${encodeURIComponent(r.id)}/export`} download>
-                  Record
-                </a>
-                <a
-                  className="btn-text"
-                  href={`/api/runs/${encodeURIComponent(r.id)}/export?format=md`}
-                  download
-                >
-                  Report
-                </a>
+            <button
+              key={r.id}
+              type="button"
+              className={`wf-itemrow ${dot}`}
+              onClick={() => onOpen(r.id)}
+            >
+              <span className={`status-dot ${dot}`} />
+              <span className="wf-itemrow-label">{shortDate(r.started_at)}</span>
+              <span className="wf-recent-muted wf-itemrow-note">
+                {r.succeeded} of {r.total} done
+                {r.failed > 0 ? ` · ${r.failed} failed` : ''}
+                {r.status === 'cancelled' ? ' · stopped' : ''}
               </span>
-            </div>
+            </button>
           )
         })}
       </div>
@@ -659,6 +792,8 @@ export const WorkflowPanel = memo(function WorkflowPanel({
   const [now, setNow] = useState(() => Date.now())
   const [planCsv, setPlanCsv] = useState('')
   const [planSkipped, setPlanSkipped] = useState<BatchPlanSkip[] | null>(null)
+  // Which kind of table the server found in the file, once it has read it.
+  const [planKind, setPlanKind] = useState<TableKind | null>(null)
   // A selection's confirmation record once loaded, or why the manifest was refused.
   const [planConfirmation, setPlanConfirmation] = useState<SelectionConfirmation | null>(null)
   const [planRefused, setPlanRefused] = useState<string | null>(null)
@@ -666,11 +801,17 @@ export const WorkflowPanel = memo(function WorkflowPanel({
   // when the server could not tell which column or series feeds an input — the
   // question it asked and the answers so far.
   const [outputRoot, setOutputRoot] = useState('')
+  // The results folder the loaded table was bound with: the server places each
+  // row's results when it reads the table, so another folder means reading it again.
+  // Set only once that reading succeeded: while the field says something else, the
+  // rows are still bound to this folder and must not run.
+  const [loadedRoot, setLoadedRoot] = useState('')
   const [mapping, setMapping] = useState<Record<string, string>>({})
   const [ask, setAsk] = useState<{ unmapped: string[]; options: string[] } | null>(null)
   // Bumped shortly before a preview's token expires, so the editor asks again.
   const [previewRound, setPreviewRound] = useState(0)
-  const [showResultsDir, setShowResultsDir] = useState(false)
+  // The preview's resolved arguments, behind a disclosure: the steps are the confirmation.
+  const [showArgs, setShowArgs] = useState(false)
   // Absolute workspace root: tool outputs come back absolute, the viewer wants
   // workspace-relative, and nobody wants to read the host prefix on every chip.
   const [root, setRoot] = useState('')
@@ -679,6 +820,8 @@ export const WorkflowPanel = memo(function WorkflowPanel({
   // state during render (below), where refs are off limits.
   const [focusedCell, setFocusedCell] = useState<{ row: number; name: string } | null>(null)
   const runWs = useRef<WebSocket | null>(null)
+  // The panel's scrolling body: a run card opens at its top.
+  const bodyRef = useRef<HTMLDivElement | null>(null)
   // A dropped socket on a live run: the id to get back on, and a counter so a
   // second drop re-arms the timer even for the same id.
   const [reattach, setReattach] = useState<{ id: string; attempt: number } | null>(null)
@@ -734,7 +877,7 @@ export const WorkflowPanel = memo(function WorkflowPanel({
             lastStepAt: startedAt,
             items: [],
             log: [],
-            current: null,
+            running: [],
             status: 'running',
             attached: true,
           })
@@ -743,7 +886,27 @@ export const WorkflowPanel = memo(function WorkflowPanel({
         if (frame.type === 'step_started') {
           const f = frame
           const since = (f.started_at && Date.parse(f.started_at)) || Date.now()
-          setRun((r) => (r ? { ...r, current: { ...f, since }, attached: true } : r))
+          const started: RunningStep = {
+            item: f.item ?? 0,
+            index: f.index,
+            server: f.server,
+            tool: f.tool,
+            since,
+          }
+          setRun((r) =>
+            r
+              ? {
+                  ...r,
+                  running: [
+                    ...r.running.filter(
+                      (x) => x.item !== started.item || x.index !== started.index,
+                    ),
+                    started,
+                  ],
+                  attached: true,
+                }
+              : r,
+          )
           return
         }
         onWorkspaceChanged?.()
@@ -751,21 +914,31 @@ export const WorkflowPanel = memo(function WorkflowPanel({
           const step = frame
           setRun((r) =>
             r
-              ? { ...r, log: [...r.log, step], current: null, lastStepAt: Date.now(), attached: true }
+              ? {
+                  ...r,
+                  log: [...r.log, step],
+                  running: r.running.filter(
+                    (x) => x.item !== (step.item ?? 0) || x.index !== step.index,
+                  ),
+                  lastStepAt: Date.now(),
+                  attached: true,
+                }
               : r,
           )
         } else if (frame.type === 'item_result') {
           const res = frame
           setRun((r) => {
             if (!r) return r
-            const prevSteps = r.items.reduce((acc, it) => acc + it.steps, 0)
+            const at = res.item ?? 0
             const item: ItemResult = {
               ok: res.ok,
               error: res.error,
               outputs: res.outputs,
-              steps: r.log.length - prevSteps,
+              steps: r.log.filter((s) => (s.item ?? 0) === at).length,
             }
-            return { ...r, items: [...r.items, item] }
+            const items = [...r.items]
+            items[at] = item
+            return { ...r, items }
           })
         } else {
           finished = true
@@ -779,7 +952,7 @@ export const WorkflowPanel = memo(function WorkflowPanel({
             }
             return {
               ...r,
-              current: null,
+              running: [],
               status: result.status ?? (result.ok ? 'done' : 'failed'),
               error: result.error,
               finishedAt: (result.finished_at && Date.parse(result.finished_at)) || Date.now(),
@@ -1008,9 +1181,10 @@ export const WorkflowPanel = memo(function WorkflowPanel({
   // scans — so the roll-out is a review-and-run. Flagged (missing/ambiguous)
   // items are surfaced, never silently run; when the server cannot tell which
   // column or series feeds an input it asks, and the answer is sent back.
-  const fillFromPlan = (name: string) =>
+  const fillFromPlan = (name: string, resultsRoot: string = outputRoot) =>
     withBusy('Building the list of runs…', async () => {
-      const res = await batchFromPlan(name, planCsv.trim(), mapping, outputRoot.trim())
+      const res = await batchFromPlan(name, planCsv.trim(), mapping, resultsRoot.trim())
+      setPlanKind(res.kind ?? null)
       setPlanConfirmation(res.confirmation ?? null)
       setPlanRefused(res.refused ? (res.error ?? 'this manifest cannot be rolled out') : null)
       if (res.refused) {
@@ -1035,6 +1209,7 @@ export const WorkflowPanel = memo(function WorkflowPanel({
         setError('No ready items. Resolve the flagged rows first.')
         return
       }
+      setLoadedRoot(resultsRoot.trim())
       setMode((m) =>
         m.kind === 'run'
           ? {
@@ -1050,10 +1225,12 @@ export const WorkflowPanel = memo(function WorkflowPanel({
   /** Forget a manifest that was being loaded (its file, mapping and flags). */
   const resetManifest = () => {
     setPlanSkipped(null)
+    setPlanKind(null)
     setPlanConfirmation(null)
     setPlanRefused(null)
     setPlanCsv('')
     setOutputRoot('')
+    setLoadedRoot('')
     setMapping({})
     setAsk(null)
   }
@@ -1061,7 +1238,7 @@ export const WorkflowPanel = memo(function WorkflowPanel({
   const beginRun = (d: WorkflowDetail) => {
     setPreview(null)
     resetManifest()
-    setShowResultsDir(false)
+    setShowArgs(false)
     setFocusedCell(null)
     // Files is the default, prefilled from whatever is selected in the explorer.
     const names = d.inputs.filter((i) => !i.default).map((i) => i.name)
@@ -1110,8 +1287,23 @@ export const WorkflowPanel = memo(function WorkflowPanel({
     setError(null)
     setPreview(null) // the token is spent
     followRun({ name, runs, labels, manifest, output_root: outputRootUsed, preview_token: token })
-    setMode({ kind: 'view' })
+    showRunCard()
   }
+
+  /** A run card opens (a run started, or a past one opened): the workflow it came
+   *  from folds away and the panel scrolls up to the card, which sits on top. */
+  const showRunCard = () => {
+    detailForRef.current = null
+    setExpanded(null)
+    setDetail(null)
+    setMode({ kind: 'view' })
+    bodyRef.current?.scrollTo({ top: 0 })
+  }
+
+  const download = (runId: string) =>
+    downloadRunExport(runId).catch((e: unknown) =>
+      setError(`Download failed: ${e instanceof Error ? e.message : String(e)}`),
+    )
 
   /** Put a finished run's unfinished items back in the editor, to check and run. */
   const reviewAgain = (r: RunState) =>
@@ -1131,7 +1323,7 @@ export const WorkflowPanel = memo(function WorkflowPanel({
       setDetail(d)
       setPreview(null)
       resetManifest()
-      setShowResultsDir(false)
+      setShowArgs(false)
       setFocusedCell(null)
       setMode({ kind: 'run', source: 'files', rows, resultsDir: '', manifest: '', outputRoot: '' })
     })
@@ -1149,9 +1341,9 @@ export const WorkflowPanel = memo(function WorkflowPanel({
 
   const renderRun = (r: RunState) => {
     const live = r.status === 'running'
-    const succeeded = r.items.filter((it) => it.ok).length
-    const failedRan = r.items.filter((it) => !it.ok).length
-    const notRun = r.total - r.items.length
+    const succeeded = r.items.filter((it) => it?.ok === true).length
+    const failedRan = r.items.filter((it) => it?.ok === false).length
+    const notRun = r.total - finishedCount(r)
     const retryRuns = r.runs.filter((_, i) => !r.items[i]?.ok)
     const duration = (r.finishedAt ?? now) - r.startedAt
     const single = r.total === 1
@@ -1166,7 +1358,7 @@ export const WorkflowPanel = memo(function WorkflowPanel({
               label={
                 single
                   ? `step ${Math.min(r.log.length + 1, r.stepsPerItem)} of ${r.stepsPerItem}`
-                  : `${r.items.length} of ${r.total}`
+                  : `${finishedCount(r)} of ${r.total}`
               }
             />
             <div className="wf-timing">
@@ -1201,7 +1393,7 @@ export const WorkflowPanel = memo(function WorkflowPanel({
           <>
             <StepRows
               steps={r.log}
-              current={live ? r.current : null}
+              current={live ? (r.running[0] ?? null) : null}
               now={now}
               stepsPerItem={r.stepsPerItem}
             />
@@ -1234,9 +1426,18 @@ export const WorkflowPanel = memo(function WorkflowPanel({
                   {single ? '' : ` ${retryRuns.length}`}
                 </button>
               )}
-              <button className="btn-plain" onClick={closeRun}>
+              <button className="btn-quiet" onClick={closeRun}>
                 Close
               </button>
+              <span className="wf-actions-secondary">
+                <button
+                  className="btn-quiet"
+                  aria-description="A zip with the run's report to read (Markdown) and its full record (JSON)"
+                  onClick={() => void download(r.runId)}
+                >
+                  Get documentation
+                </button>
+              </span>
             </>
           )}
         </div>
@@ -1259,14 +1460,25 @@ export const WorkflowPanel = memo(function WorkflowPanel({
       bindingIdx += 1
       return ready?.items[bindingIdx] ?? null
     })
+    // A loaded table's rows carry the results folder they were read with: while the
+    // field names another one (being typed, being read again, or refused), a run
+    // would write somewhere the field does not say.
+    const rootPending =
+      m.source === 'table' && m.rows.length > 0 && outputRoot.trim() !== loadedRoot
     const canRun =
-      !!ready && ready.ok && !!ready.token && readyItems.length > 0 && run?.status !== 'running'
+      !!ready &&
+      ready.ok &&
+      !!ready.token &&
+      readyItems.length > 0 &&
+      run?.status !== 'running' &&
+      !rootPending
     // The run controls appear once there is something to run: right away for
     // hand-picked files, after the plan has been loaded for a cohort.
     const showControls = m.source === 'files' || m.rows.length > 0
     const runnable = ready ? runBindings.filter((_, i) => ready.items[i]?.ok) : []
     const runnableLabels = ready ? runLabels.filter((_, i) => ready.items[i]?.ok) : []
-    const text = m.source === 'files' ? null : MANIFEST_TEXT[m.source]
+    const text = m.source === 'files' ? null : TABLE_TEXT
+    const kindText = planKind ? TABLE_KIND_TEXT[planKind] : null
     return (
       <form
         className="wf-form"
@@ -1305,12 +1517,17 @@ export const WorkflowPanel = memo(function WorkflowPanel({
               ? 'One row per run. Click a cell, then a file in the explorer, or drag a file into it.'
               : m.rows.length === 0
                 ? text.point
-                : `${text.loaded}${m.outputRoot ? ` Results go to ${display(m.outputRoot, root)}, one folder per subject.` : ''}`}
+                : (kindText?.loaded ?? '')}
         </div>
         {text && m.rows.length === 0 && (
           <>
             <div className="wf-batch-tools">
-              <PathCell value={planCsv} placeholder={text.placeholder} onChange={setPlanCsv} />
+              <PathCell
+                value={planCsv}
+                placeholder={text.placeholder}
+                onChange={setPlanCsv}
+                complete="table"
+              />
               <button
                 type="button"
                 className="btn-primary"
@@ -1325,11 +1542,7 @@ export const WorkflowPanel = memo(function WorkflowPanel({
             {planRefused && <div className="wf-step-error">Not rolled out: {planRefused}</div>}
             {ask && (
               <>
-                <div className="wf-hint">
-                  {m.source === 'selection'
-                    ? 'This workflow reads several scans. Say which selected series each one is:'
-                    : 'Say which column of the plan each input is:'}
-                </div>
+                <div className="wf-hint">{TABLE_KIND_TEXT[planKind ?? 'plan'].ask}</div>
                 {ask.unmapped.map((n) => {
                   const input = d.inputs.find((i) => i.name === n)
                   return (
@@ -1357,19 +1570,6 @@ export const WorkflowPanel = memo(function WorkflowPanel({
                 })}
               </>
             )}
-            <label className="wf-input-row">
-              <span className="wf-input-label">
-                <span className="wf-input-desc">
-                  Results folder (one sub-folder per subject). Leave blank for results/{d.name}.
-                </span>
-              </span>
-              <PathCell
-                className="wf-input"
-                value={outputRoot}
-                placeholder={`results/${d.name}`}
-                onChange={setOutputRoot}
-              />
-            </label>
           </>
         )}
         {required.length > 0 && m.rows.length > 0 && (
@@ -1490,7 +1690,7 @@ export const WorkflowPanel = memo(function WorkflowPanel({
         {planSkipped && planSkipped.length > 0 && (
           <div className="wf-hint wf-plan-skipped">
             {planSkipped.length} item(s) flagged and left out. Resolve them in the{' '}
-            {m.source === 'selection' ? 'selection' : 'plan'}, then load it again:
+            {kindText?.fix ?? 'table'}, then load it again:
             <ul className="wf-manual-list">
               {planSkipped.map((s, i) => (
                 <li key={i}>
@@ -1504,53 +1704,66 @@ export const WorkflowPanel = memo(function WorkflowPanel({
             </ul>
           </div>
         )}
-        {derived.length > 0 && m.source === 'files' && (
-          <>
-            <button
-              type="button"
-              className="btn-text wf-derived-toggle"
-              onClick={() => setShowResultsDir((v) => !v)}
-            >
-              {showResultsDir ? 'Hide' : 'Change'} where results are written
-            </button>
-            {showResultsDir && (
-              <label className="wf-input-row">
-                <span className="wf-input-label">
-                  <span className="wf-input-desc">
-                    Leave blank to write beside each input file. Applies to every row.
-                  </span>
-                </span>
-                <PathCell
-                  className="wf-input"
-                  value={m.resultsDir}
-                  placeholder="results folder"
-                  onChange={(v) => setMode({ ...m, resultsDir: v })}
-                />
-              </label>
-            )}
-          </>
+        {required.length > 0 && (m.source === 'table' || derived.length > 0) && (
+          <ResultsRow
+            value={m.source === 'files' ? m.resultsDir : outputRoot}
+            placeholder={
+              m.source === 'files'
+                ? 'the folder of each input file'
+                : `${m.outputRoot ? display(m.outputRoot, root) : `results/${d.name}`}/<subject>`
+            }
+            onChange={(v) =>
+              m.source === 'files' ? setMode({ ...m, resultsDir: v }) : setOutputRoot(v)
+            }
+            onCommit={
+              m.source === 'table' && m.rows.length > 0
+                ? (v) => {
+                    if (v.trim() !== loadedRoot) void fillFromPlan(d.name, v)
+                  }
+                : undefined
+            }
+          />
         )}
         {complete > 0 && ready && ready.steps.length > 0 && (
           <div className="wf-preview">
-            <div className="wf-hint">What will run:</div>
+            <div className="wf-preview-head">
+              <span className="wf-hint">
+                {readyItems.length > 1
+                  ? `Each of the ${readyItems.length} rows runs:`
+                  : 'This runs:'}
+              </span>
+              <button
+                type="button"
+                className="wf-args-toggle"
+                aria-expanded={showArgs}
+                onClick={() => setShowArgs((v) => !v)}
+              >
+                Arguments
+                <ChevronRightIcon
+                  size={12}
+                  className={showArgs ? 'wf-chevron open' : 'wf-chevron'}
+                />
+              </button>
+            </div>
             <ol className="wf-steps">
               {ready.steps.map((s) => (
                 <li key={s.index}>
                   <code>{s.tool}</code>
-                  <div className="wf-args">
-                    {Object.entries(s.arguments).map(([k, v]) => (
-                      <div key={k}>
-                        {k}: {display(v, root)}
-                      </div>
-                    ))}
-                  </div>
+                  {showArgs && (
+                    <div className="wf-args">
+                      {Object.entries(s.arguments).map(([k, v]) => (
+                        <div key={k}>
+                          {k}: {display(v, root)}
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </li>
               ))}
             </ol>
-            {readyItems.length > 1 && (
+            {showArgs && readyItems.length > 1 && (
               <div className="wf-hint">
-                … and {readyItems.length - 1} more row{readyItems.length === 2 ? '' : 's'} like
-                this
+                Arguments of row 1; the other rows differ only in their files.
               </div>
             )}
           </div>
@@ -1561,10 +1774,12 @@ export const WorkflowPanel = memo(function WorkflowPanel({
               className="btn-primary"
               type="submit"
               disabled={!canRun}
-            aria-label={
+            aria-description={
               canRun
                 ? 'Run these exact steps. No LLM, no permission prompts.'
-                : complete === 0
+                : rootPending
+                  ? 'The results folder changed: the table is read again for it first'
+                  : complete === 0
                   ? 'Fill in at least one row'
                   : ready
                     ? (ready.error ?? 'nothing to run')
@@ -1579,7 +1794,7 @@ export const WorkflowPanel = memo(function WorkflowPanel({
                   : 'Run'}
             </button>
           )}
-          <button className="btn-plain" type="button" onClick={() => setMode({ kind: 'view' })}>
+          <button className="btn-quiet" type="button" onClick={() => setMode({ kind: 'view' })}>
             Cancel
           </button>
           {complete > 0 && !ready && <span className="wf-recent-muted">Checking inputs…</span>}
@@ -1620,7 +1835,7 @@ export const WorkflowPanel = memo(function WorkflowPanel({
             <button
               className="btn-primary wf-run-btn"
               disabled={!d.replayable}
-              aria-label={
+              aria-description={
                 d.replayable
                   ? 'Run these exact steps on new inputs. No LLM involved.'
                   : (d.replay_error ?? '')
@@ -1631,19 +1846,19 @@ export const WorkflowPanel = memo(function WorkflowPanel({
             </button>
             <span className="wf-actions-secondary">
               <button
-                className="btn-text"
+                className="btn-quiet"
                 onClick={() => setMode({ kind: 'rename', value: d.name })}
               >
                 Rename
               </button>
               <button
-                className="btn-text"
-                aria-label="Export as a shareable .workflow.yaml file"
+                className="btn-quiet"
+                aria-description="Saves a shareable .workflow.yaml file"
                 onClick={() => void exportFile(d.name)}
               >
                 Export
               </button>
-              <button className="btn-text wf-delete" onClick={() => remove(d.name)}>
+              <button className="btn-quiet wf-delete" onClick={() => remove(d.name)}>
                 Delete
               </button>
             </span>
@@ -1651,7 +1866,10 @@ export const WorkflowPanel = memo(function WorkflowPanel({
           <RunHistory
             name={d.name}
             refresh={`${run?.runId ?? ''}:${run?.status ?? ''}`}
-            onOpen={(id) => followRun({ attach: id })}
+            onOpen={(id) => {
+              followRun({ attach: id })
+              showRunCard()
+            }}
           />
         </>
       )}
@@ -1674,7 +1892,7 @@ export const WorkflowPanel = memo(function WorkflowPanel({
             <button className="btn-primary" type="submit">
               Rename
             </button>
-            <button className="btn-plain" type="button" onClick={() => setMode({ kind: 'view' })}>
+            <button className="btn-quiet" type="button" onClick={() => setMode({ kind: 'view' })}>
               Cancel
             </button>
           </div>
@@ -1694,7 +1912,7 @@ export const WorkflowPanel = memo(function WorkflowPanel({
             className="btn-icon"
             aria-label={
               distillSessionId
-                ? 'Save the current chat as a reusable workflow'
+                ? 'Save chat as workflow'
                 : 'Send a message in the chat first'
             }
             disabled={!distillSessionId || busy !== null}
@@ -1704,11 +1922,11 @@ export const WorkflowPanel = memo(function WorkflowPanel({
           </button>
           <button
             className="btn-icon"
-            aria-label="Import a shared workflow (.workflow.yaml)"
+            aria-label="Import workflow"
             disabled={busy !== null}
             onClick={() => fileInputRef.current?.click()}
           >
-            <UploadIcon />
+            <FileImportIcon />
           </button>
           <button className="btn-icon" aria-label="Refresh" onClick={() => void reload()}>
             <RefreshIcon />
@@ -1726,7 +1944,7 @@ export const WorkflowPanel = memo(function WorkflowPanel({
           />
         </span>
       </div>
-      <div className="panel-body wf-body">
+      <div ref={bodyRef} className="panel-body wf-body">
         {error && <div className="panel-error">{error}</div>}
         {busy && (
           <div className="wf-busy">

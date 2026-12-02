@@ -12,6 +12,7 @@ import asyncio
 import hashlib
 import importlib
 import io
+import json
 import logging
 import os
 import zipfile
@@ -1829,6 +1830,19 @@ class TestReplayRuns:
         assert exported.json()["manifest"]["text"].startswith("subject_id,path")
         report = client.get(f"/api/runs/{run_id}/export", params={"format": "md"})
         assert "# MedMCP run report" in report.text and "P1/ses-1" in report.text
+        # The run card's one Download: both files in one zip, under the run's folder.
+        bundle = client.get(f"/api/runs/{run_id}/export", params={"format": "zip"})
+        assert bundle.headers["content-type"] == "application/zip"
+        assert bundle.headers["content-disposition"].endswith(f'run-{run_id}-documentation.zip"')
+        folder = f"run-{run_id}-documentation"
+        with zipfile.ZipFile(io.BytesIO(bundle.content)) as archive:
+            assert sorted(archive.namelist()) == [
+                f"{folder}/record.json",
+                f"{folder}/report.md",
+            ]
+            assert archive.read(f"{folder}/report.md").decode() == report.text
+            zipped = json.loads(archive.read(f"{folder}/record.json"))
+            assert zipped == exported.json()
         assert client.get("/api/runs/nope/export").status_code == 404
 
     def _count_calls(self, env: Path, monkeypatch: pytest.MonkeyPatch) -> list[str]:

@@ -2767,6 +2767,7 @@ async def post_batch_from_plan(name: str, payload: BatchFromPlanPayload) -> Json
             return {
                 "ok": False,
                 "error": str(exc),
+                "kind": "plan",
                 "runs": [],
                 "skipped": [],
                 "columns": columns,
@@ -3011,43 +3012,63 @@ async def get_run(run_id: str) -> JsonDict:
     return {**record.to_dict(full=True), "live": _runs.is_live(run_id)}
 
 
+def _run_record_json(run_id: str, payload: JsonDict) -> str:
+    """The run's full record as JSON: ``run.json`` with the manifest's text inlined."""
+    copy = runs.run_folder(run_id) / runs.MANIFEST_FILE
+    if payload.get("manifest") and copy.is_file():
+        with contextlib.suppress(OSError, UnicodeDecodeError):
+            payload = {
+                **payload,
+                "manifest": {**payload["manifest"], "text": copy.read_text("utf-8")},
+            }
+    record_copy = runs.run_folder(run_id) / runs.CONFIRMATION_FILE
+    manifest = cast("JsonDict", payload.get("manifest") or {})
+    selection = cast("JsonDict", manifest.get("confirmed_selection") or {})
+    if selection and record_copy.is_file():
+        with contextlib.suppress(OSError, ValueError):
+            selection = {**selection, "record": json.loads(record_copy.read_text("utf-8"))}
+            payload = {**payload, "manifest": {**manifest, "confirmed_selection": selection}}
+    return json.dumps(payload, indent=1)
+
+
 @app.get("/api/runs/{run_id}/export")
-async def export_run(run_id: str, format: Literal["json", "md"] = "json") -> Response:
-    """One run as a single file: the full record as JSON, or as a Markdown report.
+async def export_run(run_id: str, format: Literal["json", "md", "zip"] = "json") -> Response:
+    """One run as a download: the full record as JSON, a Markdown report, or both.
 
     The JSON is the run folder's ``run.json`` with the manifest's text inlined,
     so the one file carries the recipe, the environment, every item's steps,
-    results and checksums, and the plan or selection the items came from.
+    results and checksums, and the plan or selection the items came from. The
+    report is the same run laid out for reading. ``zip`` (what the run card's
+    "Get documentation" button fetches) holds both, as
+    ``run-<id>-documentation/report.md`` and ``…/record.json``, so nobody has to
+    choose between them.
     """
 
-    def _export() -> tuple[str, str] | None:
+    def _export() -> tuple[bytes, str] | None:
         record = _runs.full(run_id)
         if record is None:
             return None
         payload = record.to_dict(full=True)
         if format == "md":
-            return runrecord.render_report(payload), "text/markdown; charset=utf-8"
-        copy = runs.run_folder(run_id) / runs.MANIFEST_FILE
-        if payload.get("manifest") and copy.is_file():
-            with contextlib.suppress(OSError, UnicodeDecodeError):
-                payload["manifest"] = {**payload["manifest"], "text": copy.read_text("utf-8")}
-        record_copy = runs.run_folder(run_id) / runs.CONFIRMATION_FILE
-        manifest = cast("JsonDict", payload.get("manifest") or {})
-        selection = cast("JsonDict", manifest.get("confirmed_selection") or {})
-        if selection and record_copy.is_file():
-            with contextlib.suppress(OSError, ValueError):
-                selection = {**selection, "record": json.loads(record_copy.read_text("utf-8"))}
-                payload["manifest"] = {**manifest, "confirmed_selection": selection}
-        return json.dumps(payload, indent=1), "application/json"
+            return runrecord.render_report(payload).encode(), "text/markdown; charset=utf-8"
+        if format == "json":
+            return _run_record_json(run_id, payload).encode(), "application/json"
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+            folder = f"run-{run_id}-documentation"
+            archive.writestr(f"{folder}/report.md", runrecord.render_report(payload))
+            archive.writestr(f"{folder}/record.json", _run_record_json(run_id, payload))
+        return buffer.getvalue(), "application/zip"
 
     result = await asyncio.to_thread(_export)
     if result is None:
         raise HTTPException(status_code=404, detail=f"no run {run_id!r}")
     body, media_type = result
+    filename = f"run-{run_id}-documentation.zip" if format == "zip" else f"run-{run_id}.{format}"
     return Response(
         content=body,
         media_type=media_type,
-        headers={"Content-Disposition": f'attachment; filename="run-{run_id}.{format}"'},
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
 
 

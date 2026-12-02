@@ -90,16 +90,6 @@ function GroupList({ group }: { group: Group }) {
 export function ShortcutsWindow({ open, onClose }: ShortcutsWindowProps) {
   const winRef = useRef<HTMLDivElement>(null)
 
-  // Escape closes it, as it does the Tool stacks window.
-  useEffect(() => {
-    if (!open) return
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose()
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [open, onClose])
-
   // Focus moves into the window while it is open, so the keyboard scrolls the
   // list rather than driving what is behind the backdrop. The layer hands it
   // back to where it came from (the ? button, or the viewer) on close.

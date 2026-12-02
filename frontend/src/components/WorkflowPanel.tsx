@@ -788,7 +788,9 @@ export const WorkflowPanel = memo(function WorkflowPanel({
   const [outputRoot, setOutputRoot] = useState('')
   // The results folder the loaded table was bound with: the server places each
   // row's results when it reads the table, so another folder means reading it again.
-  const loadedRoot = useRef('')
+  // Set only once that reading succeeded: while the field says something else, the
+  // rows are still bound to this folder and must not run.
+  const [loadedRoot, setLoadedRoot] = useState('')
   const [mapping, setMapping] = useState<Record<string, string>>({})
   const [ask, setAsk] = useState<{ unmapped: string[]; options: string[] } | null>(null)
   // Bumped shortly before a preview's token expires, so the editor asks again.
@@ -1136,7 +1138,6 @@ export const WorkflowPanel = memo(function WorkflowPanel({
   // column or series feeds an input it asks, and the answer is sent back.
   const fillFromPlan = (name: string, resultsRoot: string = outputRoot) =>
     withBusy('Building the list of runs…', async () => {
-      loadedRoot.current = resultsRoot.trim()
       const res = await batchFromPlan(name, planCsv.trim(), mapping, resultsRoot.trim())
       setPlanKind(res.kind ?? null)
       setPlanConfirmation(res.confirmation ?? null)
@@ -1163,6 +1164,7 @@ export const WorkflowPanel = memo(function WorkflowPanel({
         setError('No ready items. Resolve the flagged rows first.')
         return
       }
+      setLoadedRoot(resultsRoot.trim())
       setMode((m) =>
         m.kind === 'run'
           ? {
@@ -1183,6 +1185,7 @@ export const WorkflowPanel = memo(function WorkflowPanel({
     setPlanRefused(null)
     setPlanCsv('')
     setOutputRoot('')
+    setLoadedRoot('')
     setMapping({})
     setAsk(null)
   }
@@ -1412,8 +1415,18 @@ export const WorkflowPanel = memo(function WorkflowPanel({
       bindingIdx += 1
       return ready?.items[bindingIdx] ?? null
     })
+    // A loaded table's rows carry the results folder they were read with: while the
+    // field names another one (being typed, being read again, or refused), a run
+    // would write somewhere the field does not say.
+    const rootPending =
+      m.source === 'table' && m.rows.length > 0 && outputRoot.trim() !== loadedRoot
     const canRun =
-      !!ready && ready.ok && !!ready.token && readyItems.length > 0 && run?.status !== 'running'
+      !!ready &&
+      ready.ok &&
+      !!ready.token &&
+      readyItems.length > 0 &&
+      run?.status !== 'running' &&
+      !rootPending
     // The run controls appear once there is something to run: right away for
     // hand-picked files, after the plan has been loaded for a cohort.
     const showControls = m.source === 'files' || m.rows.length > 0
@@ -1660,7 +1673,7 @@ export const WorkflowPanel = memo(function WorkflowPanel({
             onCommit={
               m.source === 'table' && m.rows.length > 0
                 ? (v) => {
-                    if (v.trim() !== loadedRoot.current) void fillFromPlan(d.name, v)
+                    if (v.trim() !== loadedRoot) void fillFromPlan(d.name, v)
                   }
                 : undefined
             }
@@ -1719,7 +1732,9 @@ export const WorkflowPanel = memo(function WorkflowPanel({
             aria-description={
               canRun
                 ? 'Run these exact steps. No LLM, no permission prompts.'
-                : complete === 0
+                : rootPending
+                  ? 'The results folder changed: the table is read again for it first'
+                  : complete === 0
                   ? 'Fill in at least one row'
                   : ready
                     ? (ready.error ?? 'nothing to run')

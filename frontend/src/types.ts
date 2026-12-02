@@ -164,6 +164,8 @@ export interface InstalledStack {
   /** The stack's tools as last listed, each with the effect it declares (null:
    *  none). Empty until the core has listed them (always, with the pool off). */
   tools: StackTool[]
+  /** Other stacks this stack requires to be installed alongside it. */
+  dependencies?: string[]
 }
 
 /** What a stack tool declares it does to the data. */
@@ -182,6 +184,8 @@ export interface CatalogEntry {
   gpu: boolean
   /** Declared egress — known before the pull, so the warning precedes the install. */
   network: boolean
+  /** Other stacks required by this stack (auto-installed alongside it). */
+  dependencies?: string[]
   installed: boolean
 }
 

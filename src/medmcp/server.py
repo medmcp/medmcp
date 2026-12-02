@@ -1304,6 +1304,21 @@ async def put_settings(payload: SettingsPayload) -> JsonDict:
         # current active state instead of being silently deactivated.
         known_stacks = {t.name for t in payload.stacks}
         new_stacks = {t.name for t in payload.stacks if t.active} | (old_stacks - known_stacks)
+        # Cascade deactivation to any active stack that depends on a deactivated stack.
+        deactivated = old_stacks - new_stacks
+        if deactivated:
+            deps_by_stack = {
+                str(s["name"]): cast("list[str]", s.get("dependencies", []))
+                for s in settings.list_installed_stacks()
+            }
+            changed_dep = True
+            while changed_dep:
+                changed_dep = False
+                for stack_name in list(new_stacks):
+                    if any(dep in deactivated for dep in deps_by_stack.get(stack_name, ())):
+                        new_stacks.discard(stack_name)
+                        deactivated.add(stack_name)
+                        changed_dep = True
         settings.save_active_server_names(new_stacks)
 
         restart = new_stacks != old_stacks or gpu_changed
@@ -1617,10 +1632,12 @@ async def get_catalog() -> JsonDict:
 async def post_stack_install(payload: StackInstallPayload) -> JsonDict:
     """Install a container stack from an image, then reload vibe-acp.
 
-    Pulls the image if needed, reads its ``org.medmcp.stack`` label, extracts its
-    skills, writes the ``stacks.d`` manifest, and restarts vibe-acp so the stack
-    is available. The image is inspected, never executed, to read the label.
+    Pulls the image if needed, reads its ``org.medmcp.stack`` label, resolves
+    any missing stack dependencies from the catalog, extracts skills, writes the
+    ``stacks.d`` manifests, and restarts vibe-acp so the stacks are available.
+    The image is inspected, never executed, to read the label.
     """
+    before = {str(s["name"]) for s in await asyncio.to_thread(settings.list_installed_stacks)}
     try:
         name = await asyncio.to_thread(
             partial(settings.install_stack_image, accept_network=payload.accept_network),
@@ -1633,6 +1650,8 @@ async def post_stack_install(payload: StackInstallPayload) -> JsonDict:
             status_code=409,
             detail={"needs_network_consent": True, "name": exc.name, "image": exc.image},
         ) from exc
+    except settings.StackDependencyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except signing.SignatureError as exc:
         _audit.warning("stack install refused: %s", exc)
         raise HTTPException(status_code=403, detail=str(exc)) from exc
@@ -1642,13 +1661,21 @@ async def post_stack_install(payload: StackInstallPayload) -> JsonDict:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+    after = {str(s["name"]) for s in await asyncio.to_thread(settings.list_installed_stacks)}
+    installed_deps = sorted(after - before - {name})
+    changed = {name, *installed_deps}
     await asyncio.to_thread(_apply_stack_change)
-    _audit.info("stack installed: %s (%s)", name, payload.image)
-    await _restart_vibe({name})
+    _audit.info(
+        "stack installed: %s (%s)%s",
+        name,
+        payload.image,
+        f" [deps: {', '.join(installed_deps)}]" if installed_deps else "",
+    )
+    await _restart_vibe(changed)
     # A reinstall replaces the image under a running backend: drop it, so the
     # next start runs the new image instead of the pool serving the old one.
-    await _apply_pool_changes({name}, {name})
-    return {"name": name, "restarted": True}
+    await _apply_pool_changes(changed, changed)
+    return {"name": name, "installed_dependencies": installed_deps, "restarted": True}
 
 
 @app.post("/api/stacks/uninstall")
@@ -1656,6 +1683,8 @@ async def post_stack_uninstall(payload: StackUninstallPayload) -> JsonDict:
     """Uninstall a container stack by name, then reload vibe-acp."""
     try:
         await asyncio.to_thread(settings.uninstall_stack, payload.name)
+    except settings.StackDependencyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
@@ -1672,9 +1701,11 @@ async def ws_stack_install(ws: WebSocket) -> None:
     """Install a stack with streamed progress.
 
     First client message: ``{"image": "...", "accept_network": bool}``. Streams
-    ``{"type":"progress","line":...}`` frames during the pull/extract, then a
-    final ``{"type":"done","name":...}`` or ``{"type":"error","message":...}``.
-    On success it reloads discovery and restarts vibe-acp (same as the POST path).
+    ``{"type":"progress","line":...}`` frames during the pull/extract (including
+    any auto-installed dependencies), then a final
+    ``{"type":"done","name":...,"installed_dependencies":[...]}`` or
+    ``{"type":"error","message":...}``. On success it reloads discovery and
+    restarts vibe-acp (same as the POST path).
 
     An image that declares network egress ends the run with
     ``{"type":"needs_network_consent","name":...}`` instead of installing, so
@@ -1697,16 +1728,32 @@ async def ws_stack_install(ws: WebSocket) -> None:
 
     async def run() -> None:
         try:
+            before = {
+                str(s["name"]) for s in await asyncio.to_thread(settings.list_installed_stacks)
+            }
             name = await asyncio.to_thread(
                 partial(settings.install_stack_image, accept_network=accept_network),
                 image,
                 on_progress,
             )
+            after = {
+                str(s["name"]) for s in await asyncio.to_thread(settings.list_installed_stacks)
+            }
+            installed_deps = sorted(after - before - {name})
+            changed = {name, *installed_deps}
             await asyncio.to_thread(_apply_stack_change)
-            _audit.info("stack installed: %s (%s)", name, image)
-            await _restart_vibe({name})
-            await _apply_pool_changes({name}, {name})  # drop a backend on the old image
-            await queue.put({"type": "done", "name": name})
+            _audit.info(
+                "stack installed: %s (%s)%s",
+                name,
+                image,
+                f" [deps: {', '.join(installed_deps)}]" if installed_deps else "",
+            )
+            await _restart_vibe(changed)
+            await _apply_pool_changes(changed, changed)  # drop a backend on the old image
+            done_frame: JsonDict = {"type": "done", "name": name}
+            if installed_deps:
+                done_frame["installed_dependencies"] = installed_deps
+            await queue.put(done_frame)
         except settings.NetworkConsentRequiredError as exc:
             await queue.put({"type": "needs_network_consent", "name": exc.name, "image": exc.image})
         except Exception as exc:  # relayed to the client as an error frame

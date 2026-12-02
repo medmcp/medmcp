@@ -58,6 +58,16 @@
         "code",
         "bug"
       ]
+    },
+    {
+      "login": "acerdur",
+      "name": "Ayhan Can Erdur",
+      "avatar_url": "https://avatars.githubusercontent.com/u/75073108?v=4",
+      "profile": "https://github.com/acerdur",
+      "contributions": [
+        "code",
+        "ideas"
+      ]
     }
   ],
   "commitType": "docs"

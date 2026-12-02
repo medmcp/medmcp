@@ -288,6 +288,7 @@ class TestListInstalled:
                 "gpu": False,
                 "network": False,
                 "jobs": [],
+                "dependencies": [],
             }
         ]
 
@@ -314,6 +315,7 @@ class TestCatalog:
                 "description": "d",
                 "gpu": True,
                 "network": False,
+                "dependencies": [],
             }
         ]
 
@@ -363,6 +365,7 @@ class TestCatalogParity:
             assert other is not None, f"{entry['name']} is missing from catalog.ghcr.json"
             assert entry["description"] == other["description"], entry["name"]
             assert entry["gpu"] == other["gpu"], entry["name"]
+            assert entry["dependencies"] == other["dependencies"], entry["name"]
 
     def test_image_refs_differ_only_by_registry(self) -> None:
         """The dev ref is ``<repo>:dev``; the published one is that repo on GHCR at ``:main``."""
@@ -661,3 +664,273 @@ def test_an_unsigned_stack_is_refused_when_only_signed_ones_are_allowed(
     ):
         settings.install_stack_image("img:tag")
     assert not any(stacks_dir.glob("*.toml"))
+
+
+class TestStackDependencies:
+    """Automatic stack dependency resolution, cycle detection, and uninstall guardrails."""
+
+    @staticmethod
+    def _fake_docker_by_image(
+        labels: dict[str, str],
+    ) -> Callable[..., subprocess.CompletedProcess[str]]:
+        """Return a `_run_docker` stub keyed by image reference."""
+
+        def fake(args: list[str], *, timeout: float = 600.0) -> subprocess.CompletedProcess[str]:
+            del timeout
+            out = ""
+            if args[:2] == ["image", "inspect"] and any(settings.STACK_LABEL in a for a in args):
+                image = args[-1]
+                out = labels.get(image, "<no value>")
+            elif args[0] == "create":
+                out = "deadbeef"
+            return subprocess.CompletedProcess(args, 0, stdout=out, stderr="")
+
+        return fake
+
+    def test_installs_missing_dependency_from_catalog(
+        self, stacks_dir: Path, tmp_path: Path
+    ) -> None:
+        """Installing a child stack auto-installs its missing catalog dependency."""
+        labels = {
+            "medmcp-neuro-core:dev": json.dumps({"name": "medmcp-neuro-core", "gpu": True}),
+            "medmcp-neuro-cancer:dev": json.dumps(
+                {
+                    "name": "medmcp-neuro-cancer",
+                    "gpu": True,
+                    "dependencies": ["medmcp-neuro-core"],
+                }
+            ),
+        }
+        cat = tmp_path / "catalog.json"
+        cat.write_text(
+            json.dumps(
+                {
+                    "stacks": [
+                        {
+                            "name": "medmcp-neuro-core",
+                            "image": "medmcp-neuro-core:dev",
+                            "description": "core",
+                            "gpu": True,
+                        },
+                        {
+                            "name": "medmcp-neuro-cancer",
+                            "image": "medmcp-neuro-cancer:dev",
+                            "description": "cancer",
+                            "gpu": True,
+                            "dependencies": ["medmcp-neuro-core"],
+                        },
+                    ]
+                }
+            )
+        )
+        progress: list[str] = []
+        with (
+            patch("medmcp.settings._run_docker", self._fake_docker_by_image(labels)),
+            patch("medmcp.settings._image_present", _always_present),
+            patch("medmcp.settings.CATALOG_PATH", cat),
+            patch("medmcp.settings.CATALOG_URL", ""),
+        ):
+            name = settings.install_stack_image("medmcp-neuro-cancer:dev", progress.append)
+
+        assert name == "medmcp-neuro-cancer"
+        assert (stacks_dir / "medmcp-neuro-core.toml").exists()
+        assert (stacks_dir / "medmcp-neuro-cancer.toml").exists()
+        child = _read_manifest(stacks_dir, "medmcp-neuro-cancer")
+        assert child["dependencies"] == ["medmcp-neuro-core"]
+        assert any("medmcp-neuro-core" in line for line in progress)
+
+    def test_falls_back_to_catalog_dependencies_when_label_omits_them(
+        self, stacks_dir: Path, tmp_path: Path
+    ) -> None:
+        """Images built without a label 'dependencies' field fall back to the catalog."""
+        labels = {
+            "medmcp-neuro-core:dev": json.dumps({"name": "medmcp-neuro-core", "gpu": True}),
+            "medmcp-neuro-cancer:dev": json.dumps({"name": "medmcp-neuro-cancer", "gpu": True}),
+        }
+        cat = tmp_path / "catalog.json"
+        cat.write_text(
+            json.dumps(
+                {
+                    "stacks": [
+                        {
+                            "name": "medmcp-neuro-core",
+                            "image": "medmcp-neuro-core:dev",
+                            "description": "core",
+                            "gpu": True,
+                        },
+                        {
+                            "name": "medmcp-neuro-cancer",
+                            "image": "medmcp-neuro-cancer:dev",
+                            "description": "cancer",
+                            "gpu": True,
+                            "dependencies": ["medmcp-neuro-core"],
+                        },
+                    ]
+                }
+            )
+        )
+        with (
+            patch("medmcp.settings._run_docker", self._fake_docker_by_image(labels)),
+            patch("medmcp.settings._image_present", _always_present),
+            patch("medmcp.settings.CATALOG_PATH", cat),
+            patch("medmcp.settings.CATALOG_URL", ""),
+        ):
+            name = settings.install_stack_image("medmcp-neuro-cancer:dev")
+
+        assert name == "medmcp-neuro-cancer"
+        assert (stacks_dir / "medmcp-neuro-core.toml").exists()
+        child = _read_manifest(stacks_dir, "medmcp-neuro-cancer")
+        assert child["dependencies"] == ["medmcp-neuro-core"]
+
+    def test_reactivates_disabled_installed_dependency(
+        self, stacks_dir: Path, tmp_path: Path
+    ) -> None:
+        """If a dependency is already installed but disabled, installing a child re-enables it."""
+        labels = {
+            "medmcp-neuro-core:dev": json.dumps({"name": "medmcp-neuro-core", "gpu": True}),
+            "medmcp-neuro-cancer:dev": json.dumps(
+                {
+                    "name": "medmcp-neuro-cancer",
+                    "gpu": True,
+                    "dependencies": ["medmcp-neuro-core"],
+                }
+            ),
+        }
+        with (
+            patch("medmcp.settings._run_docker", self._fake_docker_by_image(labels)),
+            patch("medmcp.settings._image_present", _always_present),
+        ):
+            settings.install_stack_image("medmcp-neuro-core:dev")
+            settings.save_active_server_names(set())  # disable core
+            settings.install_stack_image("medmcp-neuro-cancer:dev")
+
+        active = settings.load_active_server_names()
+        assert {"medmcp-neuro-core", "medmcp-neuro-cancer"} <= active
+
+    def test_missing_dependency_not_in_catalog_raises(
+        self, stacks_dir: Path, tmp_path: Path
+    ) -> None:
+        """An unresolvable dependency aborts before writing the child manifest."""
+        labels = {
+            "medmcp-neuro-cancer:dev": json.dumps(
+                {"name": "medmcp-neuro-cancer", "dependencies": ["medmcp-missing"]}
+            ),
+        }
+        cat = tmp_path / "catalog.json"
+        cat.write_text('{"stacks": []}')
+        with (
+            patch("medmcp.settings._run_docker", self._fake_docker_by_image(labels)),
+            patch("medmcp.settings._image_present", _always_present),
+            patch("medmcp.settings.CATALOG_PATH", cat),
+            patch("medmcp.settings.CATALOG_URL", ""),
+            pytest.raises(settings.StackDependencyError, match="medmcp-missing"),
+        ):
+            settings.install_stack_image("medmcp-neuro-cancer:dev")
+        assert not (stacks_dir / "medmcp-neuro-cancer.toml").exists()
+
+    def test_circular_dependency_raises(self, stacks_dir: Path, tmp_path: Path) -> None:
+        """Circular dependencies are detected and rejected cleanly."""
+        labels = {
+            "a:dev": json.dumps({"name": "stack-a", "dependencies": ["stack-b"]}),
+            "b:dev": json.dumps({"name": "stack-b", "dependencies": ["stack-a"]}),
+        }
+        cat = tmp_path / "catalog.json"
+        cat.write_text(
+            json.dumps(
+                {
+                    "stacks": [
+                        {"name": "stack-a", "image": "a:dev"},
+                        {"name": "stack-b", "image": "b:dev"},
+                    ]
+                }
+            )
+        )
+        with (
+            patch("medmcp.settings._run_docker", self._fake_docker_by_image(labels)),
+            patch("medmcp.settings._image_present", _always_present),
+            patch("medmcp.settings.CATALOG_PATH", cat),
+            patch("medmcp.settings.CATALOG_URL", ""),
+            pytest.raises(settings.StackDependencyError, match="Circular stack dependency"),
+        ):
+            settings.install_stack_image("a:dev")
+        assert not any(stacks_dir.glob("*.toml"))
+
+    def test_uninstall_blocked_while_dependent_installed(
+        self, stacks_dir: Path, tmp_path: Path
+    ) -> None:
+        """Uninstalling a required dependency is refused until dependents are removed."""
+        labels = {
+            "medmcp-neuro-core:dev": json.dumps({"name": "medmcp-neuro-core"}),
+            "medmcp-neuro-cancer:dev": json.dumps(
+                {"name": "medmcp-neuro-cancer", "dependencies": ["medmcp-neuro-core"]}
+            ),
+        }
+        cat = tmp_path / "catalog.json"
+        cat.write_text(
+            json.dumps(
+                {
+                    "stacks": [
+                        {"name": "medmcp-neuro-core", "image": "medmcp-neuro-core:dev"},
+                    ]
+                }
+            )
+        )
+        with (
+            patch("medmcp.settings._run_docker", self._fake_docker_by_image(labels)),
+            patch("medmcp.settings._image_present", _always_present),
+            patch("medmcp.settings.CATALOG_PATH", cat),
+            patch("medmcp.settings.CATALOG_URL", ""),
+        ):
+            settings.install_stack_image("medmcp-neuro-cancer:dev")
+
+        with pytest.raises(
+            settings.StackDependencyError,
+            match="Cannot uninstall medmcp-neuro-core: required by medmcp-neuro-cancer",
+        ):
+            settings.uninstall_stack("medmcp-neuro-core")
+
+        settings.uninstall_stack("medmcp-neuro-cancer")
+        settings.uninstall_stack("medmcp-neuro-core")
+        assert not any(stacks_dir.glob("*.toml"))
+
+    def test_legacy_manifest_without_dependencies_falls_back_to_catalog(
+        self, stacks_dir: Path, tmp_path: Path
+    ) -> None:
+        """An already-installed stack manifest lacking 'dependencies' uses catalog deps."""
+        stacks_dir.mkdir(parents=True, exist_ok=True)
+        (stacks_dir / "medmcp-neuro-core.toml").write_text(
+            'name = "medmcp-neuro-core"\n'
+            'command = "docker"\n'
+            'args = ["run", "--rm", "-i", "medmcp-neuro-core:dev"]\n'
+        )
+        (stacks_dir / "medmcp-neuro-cancer.toml").write_text(
+            'name = "medmcp-neuro-cancer"\n'
+            'command = "docker"\n'
+            'args = ["run", "--rm", "-i", "medmcp-neuro-cancer:dev"]\n'
+        )
+        cat = tmp_path / "catalog.json"
+        cat.write_text(
+            json.dumps(
+                {
+                    "stacks": [
+                        {"name": "medmcp-neuro-core", "image": "medmcp-neuro-core:dev"},
+                        {
+                            "name": "medmcp-neuro-cancer",
+                            "image": "medmcp-neuro-cancer:dev",
+                            "dependencies": ["medmcp-neuro-core"],
+                        },
+                    ]
+                }
+            )
+        )
+        with (
+            patch("medmcp.settings.CATALOG_PATH", cat),
+            patch("medmcp.settings.CATALOG_URL", ""),
+        ):
+            installed = {s["name"]: s for s in settings.list_installed_stacks()}
+            assert installed["medmcp-neuro-cancer"]["dependencies"] == ["medmcp-neuro-core"]
+            with pytest.raises(
+                settings.StackDependencyError,
+                match="Cannot uninstall medmcp-neuro-core: required by medmcp-neuro-cancer",
+            ):
+                settings.uninstall_stack("medmcp-neuro-core")

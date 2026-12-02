@@ -2600,6 +2600,21 @@ class TestStackChangeForgetsToolLists:
         assert resp.status_code == 200
         assert events == [("stop", None), ("clear", {"medmcp-neuro"})]
 
+    def test_uninstall_blocked_by_dependency_returns_409(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Uninstalling a stack required by another installed stack returns 409 Conflict."""
+
+        def _uninstall(_name: str) -> None:
+            raise settings.StackDependencyError(
+                "Cannot uninstall medmcp-neuro-core: required by medmcp-neuro-cancer"
+            )
+
+        monkeypatch.setattr(settings, "uninstall_stack", _uninstall)
+        resp = client.post("/api/stacks/uninstall", json={"name": "medmcp-neuro-core"})
+        assert resp.status_code == 409
+        assert "medmcp-neuro-cancer" in resp.json()["detail"]
+
     def test_toggling_stacks_clears_exactly_those(
         self, events: list[tuple[str, object]], client: TestClient, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -2628,6 +2643,45 @@ class TestStackChangeForgetsToolLists:
         assert resp.status_code == 200
         assert saved == [{"beta", "gamma"}]
         assert events == [("stop", None), ("clear", {"alpha", "gamma"})]
+
+    def test_disabling_dependency_cascades_to_dependents(
+        self, events: list[tuple[str, object]], client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Toggling off a dependency also deactivates any active stack that depends on it."""
+        saved: list[set[str]] = []
+
+        def _save(names: Iterable[str]) -> None:
+            saved.append(set(names))
+
+        def _noop(*_args: object) -> None:
+            return None
+
+        def _installed() -> list[dict[str, object]]:
+            return [
+                {"name": "medmcp-neuro-core", "dependencies": []},
+                {"name": "medmcp-neuro-cancer", "dependencies": ["medmcp-neuro-core"]},
+            ]
+
+        monkeypatch.setattr(
+            settings,
+            "load_active_server_names",
+            lambda: {"medmcp-neuro-core", "medmcp-neuro-cancer"},
+        )
+        monkeypatch.setattr(settings, "list_installed_stacks", _installed)
+        monkeypatch.setattr(settings, "save_active_server_names", _save)
+        monkeypatch.setattr(settings, "save_explain_enabled", _noop)
+        monkeypatch.setattr(settings, "save_provenance_enabled", _noop)
+        monkeypatch.setattr(settings, "sync_servers_to_vibe_config", _noop)
+        monkeypatch.setattr(settings, "active_servers", list)
+        stacks = [
+            {"name": "medmcp-neuro-core", "active": False},
+            {"name": "medmcp-neuro-cancer", "active": True},
+        ]
+        body = {"explain_tools": False, "record_provenance": False, "stacks": stacks}
+        resp = client.put("/api/settings", json=body)
+        assert resp.status_code == 200
+        assert saved == [set()]
+        assert events == [("stop", None), ("clear", {"medmcp-neuro-core", "medmcp-neuro-cancer"})]
 
     def test_other_restarts_leave_the_cache_alone(self, events: list[tuple[str, object]]) -> None:
         """A model or external-server change restarts vibe without clearing anything."""

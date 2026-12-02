@@ -4110,6 +4110,16 @@ textarea.wf-input {
   white-space: nowrap;
 }
 
+.market-deps {
+  min-height: 15px;
+  font-size: 11px;
+  line-height: 15px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* An installed stack's tools: a toggle at the right of the footer, the list
    below it, one line per tool. */
 .market-tools-toggle {

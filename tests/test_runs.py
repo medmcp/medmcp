@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 from collections.abc import AsyncGenerator
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -324,7 +326,7 @@ def test_items_writing_into_one_folder_at_once_each_get_their_own_files(tmp_path
     record = _strip_record(folder, scans)
 
     assert record.shared_output_folders() == frozenset({str(folder)})
-    shared = record.shared_output_folders()
+    shared = record.shared_outputs()
     first, second = (item.files(shared=shared) for item in record.items)
     assert first == [str(folder / "scan1_brain.nii.gz"), str(folder / "scan1_mask.nii.gz")]
     assert second == [str(folder / "scan10_brain.nii.gz")]  # scan1 is no prefix of it
@@ -332,6 +334,33 @@ def test_items_writing_into_one_folder_at_once_each_get_their_own_files(tmp_path
     assert [len(f["outputs"]) for f in frames] == [2, 1]
     full = record.to_dict(full=True)["items"]
     assert [len(i["outputs"]) for i in full] == [2, 1]
+
+
+def test_a_file_named_after_no_row_is_the_row_s_it_was_written_during(tmp_path: Path) -> None:
+    """In a shared folder a tool's fixed-name output is kept: by when it was written."""
+    folder = tmp_path / "scans"
+    folder.mkdir()
+    scans = [folder / "scan1.nii.gz", folder / "scan2.nii.gz"]
+    for scan in scans:
+        scan.write_bytes(b"x")
+    record = _strip_record(folder, scans)
+    # One row after the other: row 1 ran 00:00-00:10, row 2 00:20-00:30.
+    windows = [
+        ("2020-01-01T00:00:00+00:00", "2020-01-01T00:00:10+00:00"),
+        ("2020-01-01T00:00:20+00:00", "2020-01-01T00:00:30+00:00"),
+    ]
+    for item, (began, ended) in zip(record.items, windows, strict=True):
+        item.steps[0].started_at, item.steps[0].finished_at = began, ended
+    base = datetime(2020, 1, 1, tzinfo=UTC).timestamp()
+    written = {"scan1_brain.nii.gz": 5, "log_a.txt": 5, "scan2_brain.nii.gz": 25, "log_b.txt": 25}
+    for name, at in written.items():
+        (folder / name).write_bytes(b"o")
+        os.utime(folder / name, (base + at, base + at))
+
+    shared = record.shared_outputs()
+    first, second = (item.files(shared=shared) for item in record.items)
+    assert first == [str(folder / "log_a.txt"), str(folder / "scan1_brain.nii.gz")]
+    assert second == [str(folder / "log_b.txt"), str(folder / "scan2_brain.nii.gz")]
 
 
 def test_a_folder_only_one_item_writes_into_is_not_shared(tmp_path: Path) -> None:

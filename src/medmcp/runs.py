@@ -48,7 +48,7 @@ import logging
 import re
 import secrets
 import shutil
-from collections.abc import Callable
+from collections.abc import Callable, Set
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -160,6 +160,16 @@ class StepRecord:
         )
 
 
+@dataclass(frozen=True)
+class SharedOutputs:
+    """What tells the items' files apart in output folders several items write into."""
+
+    folders: frozenset[str]
+    """The output folders more than one item writes into."""
+    stems: frozenset[str]
+    """The bare names of what every item of the run read and produced."""
+
+
 @dataclass
 class ItemRecord:
     """One input binding of a run and what happened to it."""
@@ -182,7 +192,7 @@ class ItemRecord:
         return [v for s in self.steps for v in s.produced.values()]
 
     def files(
-        self, *, limit: int = OUTPUT_FILES_LIMIT, shared: frozenset[str] = frozenset()
+        self, *, limit: int = OUTPUT_FILES_LIMIT, shared: SharedOutputs | None = None
     ) -> list[str]:
         """The output *files* the item left behind — what a person wants to open.
 
@@ -194,11 +204,13 @@ class ItemRecord:
         echoes it. Only files that exist count; a prefix expands to the files it
         names, and an output folder to the files that appeared in it during the
         step. In a folder several items write into (*shared*, see
-        :meth:`RunRecord.shared_output_folders`), items may run at the same time, so
-        "appeared during the step" is not enough: there a file is this item's only
-        when its name starts with the name of something the item read or produced
-        (``scan1_brain.nii.gz`` is ``scan1.nii.gz``'s), as imaging tools name their
-        outputs.
+        :meth:`RunRecord.shared_outputs`), items may run at the same time, so
+        "appeared during the step" is not enough: there a file named after
+        something an item read or produced (``scan1_brain.nii.gz`` is
+        ``scan1.nii.gz``'s, as imaging tools name their outputs) is that item's and
+        no other's. A file named after no item (``report.csv``) is still an output:
+        it is the item's whose step it was written during, and of each of them when
+        several were running then.
         """
         out: list[str] = []
         seen: set[str] = set()
@@ -226,12 +238,21 @@ class ItemRecord:
             for value in candidates:
                 if written.get(value) == "dir":
                     found = _files_written_in(value, since=step.started_at)
-                    if str(Path(value)) in shared:
+                    if shared is not None and str(Path(value)) in shared.folders:
                         own_inputs = set(self.read_files())
+                        own = self.stems()
+                        others = shared.stems - own
+                        during = set(
+                            _files_written_in(value, since=step.started_at, until=step.finished_at)
+                        )
                         found = [
                             f
                             for f in found
-                            if f not in own_inputs and _named_after(f, self._stems())
+                            if f not in own_inputs
+                            and (
+                                _named_after(f, own)
+                                or (f in during and not _named_after(f, others))
+                            )
                         ]
                 else:
                     found = _files_for(value)
@@ -239,7 +260,7 @@ class ItemRecord:
                     return out
         return out
 
-    def _stems(self) -> set[str]:
+    def stems(self) -> set[str]:
         """The bare names of what this item read and produced (``scan1`` for ``scan1.nii.gz``)."""
         values = [*self.read_files(), *(v for s in self.steps for v in s.produced.values())]
         return {_stem(Path(v).name) for v in values if v} - {""}
@@ -263,7 +284,7 @@ class ItemRecord:
                             out.append(text)
         return out
 
-    def to_dict(self, *, full: bool = False, shared: frozenset[str] = frozenset()) -> JsonDict:
+    def to_dict(self, *, full: bool = False, shared: SharedOutputs | None = None) -> JsonDict:
         """Plain-dict form: the index entry, or with ``full`` the run-folder record."""
         out: JsonDict = {
             "inputs": self.inputs,
@@ -345,7 +366,7 @@ class RunRecord:
         it adds the recipe, the environment, the manifest reference, the
         confirmation, and per item the checksums and each step's result.
         """
-        shared = self.shared_output_folders() if full else frozenset[str]()
+        shared = self.shared_outputs() if full else None
         out: JsonDict = {
             **self.summary(),
             "items": [i.to_dict(full=full, shared=shared) for i in self.items],
@@ -404,6 +425,13 @@ class RunRecord:
                             writers.setdefault(str(Path(text)), set()).add(index)
         return frozenset(folder for folder, items in writers.items() if len(items) > 1)
 
+    def shared_outputs(self) -> SharedOutputs:
+        """What :meth:`ItemRecord.files` tells the items' files apart with in shared folders."""
+        stems: set[str] = set()
+        for item in self.items:
+            stems |= item.stems()
+        return SharedOutputs(self.shared_output_folders(), frozenset(stems))
+
     def frames(self) -> list[JsonDict]:
         """The streaming frames a client attached from the start would have seen.
 
@@ -423,7 +451,7 @@ class RunRecord:
                 "labels": [i.label for i in self.items],
             }
         ]
-        shared = self.shared_output_folders()
+        shared = self.shared_outputs()
         for index, item in enumerate(self.items):
             for step in item.steps:
                 out.append(step_frame(index, step))
@@ -435,7 +463,7 @@ class RunRecord:
 
     def result_frame(self) -> JsonDict:
         """The terminal frame (``ok`` only for a run where every item succeeded)."""
-        shared = self.shared_output_folders()
+        shared = self.shared_outputs()
         return {
             "type": "result",
             "status": self.status,
@@ -468,7 +496,7 @@ def _stem(name: str) -> str:
     return Path(name).stem
 
 
-def _named_after(path: str, stems: set[str]) -> bool:
+def _named_after(path: str, stems: Set[str]) -> bool:
     """Whether *path*'s name is one of *stems* or starts with one and a separator."""
     name = Path(path).name
     return any(
@@ -491,8 +519,10 @@ def _files_for(value: str) -> list[str]:
         return []
 
 
-def _files_written_in(folder: str, *, since: str) -> list[str]:
+def _files_written_in(folder: str, *, since: str, until: str = "") -> list[str]:
     """Files directly in an output *folder* that were written at or after *since*.
+
+    With *until* (when the step ended), only those written by then.
 
     An output folder may be shared (results beside the scans), so everything in
     it is not this step's output; what changed while the step ran is. Without a
@@ -500,13 +530,14 @@ def _files_written_in(folder: str, *, since: str) -> list[str]:
     """
     try:
         started = datetime.fromisoformat(since).timestamp() - 1.0
+        ended = datetime.fromisoformat(until).timestamp() + 1.0 if until else float("inf")
         path = Path(folder)
         if not path.is_dir():
             return []
         return [
             str(p)
             for p in sorted(path.iterdir())
-            if p.is_file() and not p.is_symlink() and p.stat().st_mtime >= started
+            if p.is_file() and not p.is_symlink() and started <= p.stat().st_mtime <= ended
         ]
     except (OSError, ValueError):
         return []
@@ -528,7 +559,7 @@ def step_frame(item: int, step: StepRecord) -> JsonDict:
     }
 
 
-def item_frame(index: int, item: ItemRecord, shared: frozenset[str] = frozenset()) -> JsonDict:
+def item_frame(index: int, item: ItemRecord, shared: SharedOutputs | None = None) -> JsonDict:
     """The ``item_result`` frame for a finished item (*shared*: see :meth:`ItemRecord.files`)."""
     return {
         "type": "item_result",
@@ -846,7 +877,7 @@ class RunManager:
     async def _checksum_item(self, record: RunRecord, index: int) -> None:
         """Hash what item *index* read and wrote, off the event loop."""
         entry = record.items[index]
-        shared = record.shared_output_folders()
+        shared = record.shared_outputs()
 
         def _work() -> tuple[list[JsonDict], list[JsonDict]]:
             return (
@@ -907,7 +938,7 @@ class RunManager:
             entry.error = res.error
             self._save(record)
             self._save_folder(record)
-            self._broadcast(live, item_frame(item, entry, record.shared_output_folders()))
+            self._broadcast(live, item_frame(item, entry, record.shared_outputs()))
             if entry.steps:
                 hashing.append(asyncio.create_task(self._checksum_item(record, item)))
 

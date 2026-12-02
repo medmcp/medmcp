@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type ReactNode } from 'react'
+import { useCallback, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import {
   ChoiceContext,
@@ -46,14 +46,6 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
     },
     [pending],
   )
-  useEffect(() => {
-    if (!pending) return
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') settle(null)
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [pending, settle])
   return (
     <ConfirmContext.Provider value={confirm}>
       <ChoiceContext.Provider value={choose}>
@@ -72,11 +64,11 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
                 <h3 id="confirm-question">{pending.question}</h3>
                 {pending.body && <p>{pending.body}</p>}
                 <div className="modal-actions">
-                  <button type="button" className="btn-text" autoFocus onClick={() => settle(null)}>
+                  <button type="button" className="btn-quiet" autoFocus onClick={() => settle(null)}>
                     Cancel
                   </button>
                   {pending.alt && (
-                    <button type="button" className="btn-text" onClick={() => settle('alt')}>
+                    <button type="button" className="btn-quiet" onClick={() => settle('alt')}>
                       {pending.alt}
                     </button>
                   )}

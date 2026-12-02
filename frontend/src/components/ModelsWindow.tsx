@@ -192,7 +192,7 @@ export function ModelsWindow({ open, onClose }: ModelsWindowProps) {
                     <div className="ext-mcp-server-actions">
                       {!m.active && !run && (
                         <button
-                          className="btn-plain"
+                          className="btn-quiet"
                           disabled={busy || !state.reachable}
                           onClick={() => use(m)}
                         >
@@ -201,7 +201,7 @@ export function ModelsWindow({ open, onClose }: ModelsWindowProps) {
                       )}
                       {m.deletable && !run && (
                         <button
-                          className="btn-text"
+                          className="btn-quiet"
                           disabled={busy}
                           onClick={() => remove(m)}
                         >
@@ -209,7 +209,7 @@ export function ModelsWindow({ open, onClose }: ModelsWindowProps) {
                         </button>
                       )}
                       {run && (
-                        <button className="btn-text" onClick={cancel}>
+                        <button className="btn-quiet" onClick={cancel}>
                           Cancel
                         </button>
                       )}
@@ -248,7 +248,7 @@ export function ModelsWindow({ open, onClose }: ModelsWindowProps) {
                 Apache 2.0. Continue only if its terms fit your use.
               </p>
               <div className="modal-actions">
-                <button className="btn-text" onClick={() => setConsent(null)}>
+                <button className="btn-quiet" onClick={() => setConsent(null)}>
                   Cancel
                 </button>
                 <button

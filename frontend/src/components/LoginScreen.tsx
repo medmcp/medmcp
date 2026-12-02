@@ -31,6 +31,7 @@ export default function LoginScreen() {
           className="login-input"
           type="password"
           aria-label="Password"
+          placeholder="Password"
           autoComplete="current-password"
           value={value}
           onChange={(e) => setValue(e.target.value)}

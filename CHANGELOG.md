@@ -6,6 +6,10 @@ Notable, user-visible changes to MedMCP. Format follows
 
 ## Unreleased
 
+### Added
+
+- Tool stacks: stack-level dependencies (`dependencies` field in the `org.medmcp.stack` image label or catalog) are auto-installed and enabled alongside dependent stacks, shown as `Requires: …` on stack cards, and guarded against circular dependencies, accidental disabling (with a confirmation to toggle off dependent stacks), and uninstalling while a dependent stack is installed.
+
 ## 0.9.1 — 2026-11-30
 
 ### Added

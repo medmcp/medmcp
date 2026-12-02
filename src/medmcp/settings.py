@@ -431,6 +431,41 @@ class NetworkConsentRequiredError(Exception):
         self.image = image
 
 
+class StackDependencyError(Exception):
+    """A stack dependency cannot be satisfied or blocks an uninstall."""
+
+
+def _parse_dependencies(raw: object, *, strict: bool = False) -> list[str]:
+    """Normalize a ``dependencies`` list of stack names, preserving order.
+
+    In *strict* mode (image labels), malformed types or invalid stack names
+    raise :class:`ValueError`. In non-strict mode (manifests, catalogs),
+    malformed entries are skipped so one bad field does not break discovery.
+    """
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        if strict:
+            raise ValueError("'dependencies' must be a list of stack names")
+        return []
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in cast("list[Any]", raw):
+        if not isinstance(item, str):
+            if strict:
+                raise ValueError(f"invalid dependency name: {item!r}")
+            continue
+        dep = item.strip()
+        if not _STACK_NAME_RE.fullmatch(dep):
+            if strict:
+                raise ValueError(f"invalid dependency name: {item!r}")
+            continue
+        if dep not in seen:
+            seen.add(dep)
+            out.append(dep)
+    return out
+
+
 def stack_has_network(args: list[str]) -> bool:
     """Whether a manifest's ``docker run`` args leave the stack with egress."""
     if "--network" not in args:
@@ -541,6 +576,9 @@ def _load_stack_manifests() -> list[JsonDict]:
         index = workspace_note.parse_dataset_index(name, raw.get("dataset_index"))
         if index is not None:
             entry["dataset_index"] = index.manifest()
+        deps = _parse_dependencies(raw.get("dependencies"))
+        if deps:
+            entry["dependencies"] = deps
         manifests.append(entry)
     return manifests
 
@@ -1860,7 +1898,10 @@ def read_stack_label(image: str) -> JsonDict:
         raise ValueError(f"malformed {STACK_LABEL} label on {image}: {exc}") from exc
     if not isinstance(meta, dict) or not str(cast("JsonDict", meta).get("name", "")).strip():
         raise ValueError(f"{STACK_LABEL} label on {image} missing 'name'")
-    return cast("JsonDict", meta)
+    parsed = cast("JsonDict", meta)
+    if "dependencies" in parsed:
+        parsed["dependencies"] = _parse_dependencies(parsed.get("dependencies"), strict=True)
+    return parsed
 
 
 def resolve_image_digest(image: str) -> str | None:
@@ -2021,18 +2062,24 @@ def unsigned_stacks_refused() -> bool:
 
 
 def install_stack_image(
-    image: str, on_progress: ProgressFn | None = None, *, accept_network: bool = False
+    image: str,
+    on_progress: ProgressFn | None = None,
+    *,
+    accept_network: bool = False,
+    _visiting: tuple[str, ...] = (),
 ) -> str:
     """Install a container stack from *image* and return its name.
 
     Pulls the image if absent (streaming progress to *on_progress*), reads its
-    ``org.medmcp.stack`` label, extracts its skills next to the manifest, writes
-    ``stacks.d/<name>.toml`` (the launch recipe), and marks the stack active.
-    Idempotent — re-installing overwrites. Raises as :func:`read_stack_label`,
-    ValueError for a bad name in the label, and
-    :class:`NetworkConsentRequiredError` when the image declares egress and
-    *accept_network* was not set — the caller has to have put that to the
-    operator first.
+    ``org.medmcp.stack`` label, resolves and installs any missing stack
+    ``dependencies`` from the active catalog, extracts its skills next to the
+    manifest, writes ``stacks.d/<name>.toml`` (the launch recipe), and marks
+    the stack active. Idempotent — re-installing overwrites. Raises as
+    :func:`read_stack_label`, ValueError for a bad name or dependency in the
+    label, :class:`StackDependencyError` on circular or unresolvable
+    dependencies, and :class:`NetworkConsentRequiredError` when the image (or a
+    dependency) declares egress and *accept_network* was not set — the caller
+    has to have put that to the operator first.
     """
 
     def report(msg: str) -> None:
@@ -2077,6 +2124,56 @@ def install_stack_image(
     if meta.get("network") and not accept_network:
         raise NetworkConsentRequiredError(name, image)
 
+    catalog_entries: list[JsonDict] | None = None
+    if "dependencies" in meta:
+        dependencies = _parse_dependencies(meta.get("dependencies"), strict=True)
+    else:
+        # Fall back to the catalog entry's declared dependencies so already-published
+        # images that predate the OCI label field still resolve dependencies.
+        catalog_entries = load_catalog()
+        match = next(
+            (e for e in catalog_entries if e["name"] == name or e["image"] == image),
+            None,
+        )
+        dependencies = _parse_dependencies(match.get("dependencies")) if match else []
+    if dependencies:
+        chain = (*_visiting, name)
+        for dep in dependencies:
+            if dep in chain:
+                cycle = " -> ".join((*chain[chain.index(dep) :], dep))
+                raise StackDependencyError(f"Circular stack dependency detected: {cycle}")
+        installed = {str(s["name"]) for s in list_installed_stacks()}
+        catalog_by_name: dict[str, str] | None = None
+        for dep in dependencies:
+            if dep in installed:
+                # Re-activate an already-installed dependency if it was disabled.
+                if ACTIVE_STACKS_PATH.exists():
+                    save_active_server_names(load_active_server_names() | {dep})
+                continue
+            if catalog_by_name is None:
+                if catalog_entries is None:
+                    catalog_entries = load_catalog()
+                catalog_by_name = {str(e["name"]): str(e["image"]) for e in catalog_entries}
+            dep_image = catalog_by_name.get(dep)
+            if not dep_image:
+                raise StackDependencyError(
+                    f"Cannot install {name}: required dependency {dep!r} is not installed "
+                    "and not found in the stack catalog."
+                )
+            report(f"Installing dependency {dep} ({dep_image})…")
+            dep_name = install_stack_image(
+                dep_image,
+                on_progress,
+                accept_network=accept_network,
+                _visiting=chain,
+            )
+            if dep_name != dep:
+                raise StackDependencyError(
+                    f"Catalog image {dep_image!r} for dependency {dep!r} "
+                    f"installed {dep_name!r} instead."
+                )
+            installed.add(dep_name)
+
     args: list[str] = ["run", "--rm", "-i"]
     if meta.get("gpu"):
         # ${MEDMCP_GPU} is expanded at load time (defaults to "all"), so the GPU
@@ -2112,6 +2209,9 @@ def install_stack_image(
     if index is not None:
         entry["dataset_index"] = index.manifest()
 
+    if dependencies:
+        entry["dependencies"] = dependencies
+
     # Skills live inside the image but the agent loads them from the core fs, so
     # extract them next to the manifest and point skills_path there.
     in_image_skills = meta.get("skills_path")
@@ -2134,16 +2234,57 @@ def install_stack_image(
     return name
 
 
+def _catalog_dependencies_by_name() -> dict[str, list[str]]:
+    """Map catalog stack names to their declared dependencies (best-effort)."""
+    return {
+        str(e["name"]): list(cast("list[str]", e.get("dependencies", [])))
+        for e in load_catalog()
+        if e.get("dependencies")
+    }
+
+
+def _effective_manifest_dependencies(
+    manifest: JsonDict, catalog_deps: dict[str, list[str]]
+) -> list[str]:
+    """Return a stack manifest's dependencies, falling back to the catalog.
+
+    Older manifests written before stack dependencies existed have no
+    ``dependencies`` key; falling back to the catalog ensures uninstall and
+    disable guardrails still protect their required stacks without forcing a
+    reinstall.
+    """
+    if "dependencies" in manifest:
+        return list(cast("list[str]", manifest["dependencies"]))
+    return list(catalog_deps.get(str(manifest["name"]), ()))
+
+
 def uninstall_stack(name: str) -> None:
     """Remove an installed container stack's manifest and extracted skills.
 
-    Raises ValueError for a bad name, FileNotFoundError if not installed.
+    Raises ValueError for a bad name, FileNotFoundError if not installed, and
+    :class:`StackDependencyError` if another installed stack depends on *name*.
     """
     if not _STACK_NAME_RE.fullmatch(name):
         raise ValueError(f"invalid stack name: {name!r}")
     manifest = STACKS_D_PATH / f"{name}.toml"
     if not manifest.exists():
         raise FileNotFoundError(f"no installed stack named {name!r}")
+    manifests = _load_stack_manifests()
+    catalog_deps = (
+        _catalog_dependencies_by_name()
+        if any("dependencies" not in m for m in manifests if m["name"] != name)
+        else {}
+    )
+    dependents = sorted(
+        str(m["name"])
+        for m in manifests
+        if m["name"] != name and name in _effective_manifest_dependencies(m, catalog_deps)
+    )
+    if dependents:
+        req = ", ".join(dependents)
+        raise StackDependencyError(
+            f"Cannot uninstall {name}: required by {req}. Uninstall {req} first."
+        )
     manifest.unlink()
     shutil.rmtree(STACKS_D_PATH / name, ignore_errors=True)
     if ACTIVE_STACKS_PATH.exists():
@@ -2152,8 +2293,12 @@ def uninstall_stack(name: str) -> None:
 
 def list_installed_stacks() -> list[JsonDict]:
     """Return installed container stacks (from stacks.d manifests): name, image, gpu."""
+    manifests = _load_stack_manifests()
+    catalog_deps = (
+        _catalog_dependencies_by_name() if any("dependencies" not in m for m in manifests) else {}
+    )
     out: list[JsonDict] = []
-    for m in _load_stack_manifests():
+    for m in manifests:
         args = cast("list[str]", m.get("args", []))
         out.append(
             {
@@ -2166,6 +2311,7 @@ def list_installed_stacks() -> list[JsonDict]:
                 "jobs": sorted(
                     cast("list[str]", cast("JsonDict", m.get("job") or {}).get("tools", []))
                 ),
+                "dependencies": _effective_manifest_dependencies(m, catalog_deps),
             }
         )
     return out
@@ -2219,6 +2365,7 @@ def load_catalog() -> list[JsonDict]:
                 "description": str(e.get("description", "")),
                 "gpu": bool(e.get("gpu", False)),
                 "network": bool(e.get("network", False)),
+                "dependencies": _parse_dependencies(e.get("dependencies")),
             }
         )
     return out

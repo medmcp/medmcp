@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import {
+  ApiError,
   fetchCatalog,
   fetchInstalledStacks,
   fetchJobs,
@@ -69,6 +70,8 @@ interface StackItem {
   /** Installed but absent from the catalog — a hand-installed image or a local
    *  uv-tool stack. Shown so the list is the whole truth, not just the catalogue. */
   offCatalog: boolean
+  /** Other stacks this stack requires to be installed and enabled alongside it. */
+  dependencies: string[]
 }
 
 /**
@@ -88,6 +91,8 @@ export function StackMarketplace({ open, onClose }: StackMarketplaceProps) {
   const [networkNames, setNetworkNames] = useState<Set<string>>(new Set())
   // Each installed stack's tools with their declared effects (empty until listed).
   const [toolsByStack, setToolsByStack] = useState<Map<string, StackTool[]>>(new Map())
+  // Each installed stack's declared dependencies (stack names).
+  const [depsByStack, setDepsByStack] = useState<Map<string, string[]>>(new Map())
   // Cards whose full description / tool list the reader opened.
   const [openDescs, setOpenDescs] = useState<Set<string>>(new Set())
   const [openTools, setOpenTools] = useState<Set<string>>(new Set())
@@ -103,6 +108,16 @@ export function StackMarketplace({ open, onClose }: StackMarketplaceProps) {
     image: string
     name: string
     after?: () => void
+  } | null>(null)
+  // Set when disabling a stack would also disable active stacks that depend on it.
+  const [disableConfirm, setDisableConfirm] = useState<{
+    name: string
+    dependents: string[]
+  } | null>(null)
+  // Set when uninstalling a stack is blocked because other installed stacks depend on it.
+  const [uninstallBlocked, setUninstallBlocked] = useState<{
+    name: string
+    message: string
   } | null>(null)
   const [manualImage, setManualImage] = useState('')
   // Background jobs (a training, say) that are running right now. They outlive
@@ -139,6 +154,17 @@ export function StackMarketplace({ open, onClose }: StackMarketplaceProps) {
     }
   }
 
+  const mergeDeps = (inst: { name: string; dependencies?: string[] }[], cat: CatalogEntry[]) => {
+    const map = new Map<string, string[]>()
+    for (const c of cat) {
+      if (c.dependencies && c.dependencies.length > 0) map.set(c.name, c.dependencies)
+    }
+    for (const i of inst) {
+      if (i.dependencies && i.dependencies.length > 0) map.set(i.name, i.dependencies)
+    }
+    return map
+  }
+
   const reload = async () => {
     const [s, inst, cat] = await Promise.all([
       fetchSettings(),
@@ -149,6 +175,7 @@ export function StackMarketplace({ open, onClose }: StackMarketplaceProps) {
     setContainerNames(new Set(inst.map((i) => i.name)))
     setNetworkNames(new Set(inst.filter((i) => i.network).map((i) => i.name)))
     setToolsByStack(new Map(inst.map((i) => [i.name, i.tools ?? []])))
+    setDepsByStack(mergeDeps(inst, cat))
     setCatalog(cat)
   }
 
@@ -162,6 +189,7 @@ export function StackMarketplace({ open, onClose }: StackMarketplaceProps) {
         setContainerNames(new Set(inst.map((i) => i.name)))
         setNetworkNames(new Set(inst.filter((i) => i.network).map((i) => i.name)))
         setToolsByStack(new Map(inst.map((i) => [i.name, i.tools ?? []])))
+        setDepsByStack(mergeDeps(inst, cat))
         setCatalog(cat)
         setError(null)
       })
@@ -195,6 +223,7 @@ export function StackMarketplace({ open, onClose }: StackMarketplaceProps) {
   const items = useMemo<StackItem[]>(() => {
     const byName = new Map<string, StackItem>()
     for (const c of catalog) {
+      const installedDeps = depsByStack.get(c.name)
       byName.set(c.name, {
         name: c.name,
         image: c.image,
@@ -204,6 +233,7 @@ export function StackMarketplace({ open, onClose }: StackMarketplaceProps) {
         installed: c.installed,
         active: false,
         offCatalog: false,
+        dependencies: installedDeps && installedDeps.length > 0 ? installedDeps : (c.dependencies ?? []),
       })
     }
     for (const s of state?.stacks ?? []) {
@@ -212,6 +242,8 @@ export function StackMarketplace({ open, onClose }: StackMarketplaceProps) {
         existing.installed = true
         existing.active = s.active
         existing.version = s.version
+        const installedDeps = depsByStack.get(s.name)
+        if (installedDeps && installedDeps.length > 0) existing.dependencies = installedDeps
       } else {
         byName.set(s.name, {
           name: s.name,
@@ -223,11 +255,12 @@ export function StackMarketplace({ open, onClose }: StackMarketplaceProps) {
           active: s.active,
           version: s.version,
           offCatalog: true,
+          dependencies: depsByStack.get(s.name) ?? [],
         })
       }
     }
     return [...byName.values()].sort((a, b) => a.name.localeCompare(b.name))
-  }, [catalog, state, containerNames, networkNames])
+  }, [catalog, state, containerNames, networkNames, depsByStack])
 
   const visible = useMemo(() => {
     const q = query.trim().toLowerCase()
@@ -267,6 +300,7 @@ export function StackMarketplace({ open, onClose }: StackMarketplaceProps) {
         line?: string
         name?: string
         image?: string
+        installed_dependencies?: string[]
         message?: string
       }
       if (m.type === 'progress') {
@@ -282,8 +316,10 @@ export function StackMarketplace({ open, onClose }: StackMarketplaceProps) {
       }
       if (m.type === 'done') {
         after?.()
+        const deps = m.installed_dependencies ?? []
+        const extra = deps.length > 0 ? ` (and ${deps.join(', ')})` : ''
         reload()
-          .then(() => setNotice(`Installed ${m.name}. The agent restarted.`))
+          .then(() => setNotice(`Installed ${m.name}${extra}. The agent restarted.`))
           .catch((e: unknown) => setError(String(e)))
       } else {
         setError(m.message ?? 'install failed')
@@ -313,15 +349,57 @@ export function StackMarketplace({ open, onClose }: StackMarketplaceProps) {
         await reload()
         setNotice(`Uninstalled ${name}. The agent restarted.`)
       })
-      .catch((e: unknown) => setError(String(e)))
+      .catch((e: unknown) => {
+        if (e instanceof ApiError && e.status === 409) {
+          setUninstallBlocked({ name, message: e.message })
+        } else {
+          setError(e instanceof Error ? e.message : String(e))
+        }
+      })
       .finally(() => setBusy(false))
   }
 
-  const setActive = (name: string, value: boolean) => {
+  /** All currently active stacks that (directly or transitively) depend on *name*. */
+  const activeDependentsOf = (name: string): string[] => {
+    if (!state) return []
+    const activeSet = new Set(state.stacks.filter((x) => x.active).map((x) => x.name))
+    const found = new Set<string>()
+    const queue = [name]
+    while (queue.length > 0) {
+      const current = queue.shift()!
+      for (const [stackName, deps] of depsByStack.entries()) {
+        if (stackName === name || found.has(stackName) || !activeSet.has(stackName)) continue
+        if (deps.includes(current)) {
+          found.add(stackName)
+          queue.push(stackName)
+        }
+      }
+    }
+    return [...found].sort()
+  }
+
+  /** All currently inactive installed stacks that *name* (directly or transitively) depends on. */
+  const inactiveDependenciesOf = (name: string): string[] => {
+    if (!state) return []
+    const inactiveSet = new Set(state.stacks.filter((x) => !x.active).map((x) => x.name))
+    const found = new Set<string>()
+    const queue = [name]
+    while (queue.length > 0) {
+      const current = queue.shift()!
+      for (const dep of depsByStack.get(current) ?? []) {
+        if (dep === name || found.has(dep)) continue
+        if (inactiveSet.has(dep)) found.add(dep)
+        queue.push(dep)
+      }
+    }
+    return [...found].sort()
+  }
+
+  const applyActiveChanges = (names: Set<string>, value: boolean) => {
     if (!state) return
     const next = {
       ...state,
-      stacks: state.stacks.map((x) => (x.name === name ? { ...x, active: value } : x)),
+      stacks: state.stacks.map((x) => (names.has(x.name) ? { ...x, active: value } : x)),
     }
     setState(next)
     saveSettings(next)
@@ -330,6 +408,21 @@ export function StackMarketplace({ open, onClose }: StackMarketplaceProps) {
         if (restarted) setNotice('Agent restarted. The chat starts a fresh session.')
       })
       .catch((e: unknown) => setError(String(e)))
+  }
+
+  const setActive = (name: string, value: boolean) => {
+    if (!state) return
+    if (!value) {
+      const dependents = activeDependentsOf(name)
+      if (dependents.length > 0) {
+        setDisableConfirm({ name, dependents })
+        return
+      }
+      applyActiveChanges(new Set([name]), false)
+      return
+    }
+    const deps = inactiveDependenciesOf(name)
+    applyActiveChanges(new Set([name, ...deps]), true)
   }
 
   if (!open) return null
@@ -429,6 +522,9 @@ export function StackMarketplace({ open, onClose }: StackMarketplaceProps) {
                             : 'No description provided.')}
                       </span>
                     </button>
+                    <div className="market-deps">
+                      {i.dependencies.length > 0 ? `Requires: ${i.dependencies.join(', ')}` : ''}
+                    </div>
                     <div className="market-image">{i.version ? `v${i.version}` : i.image}</div>
                     <div className="market-card-foot">
                       {installingImage === i.image ? (
@@ -543,6 +639,59 @@ export function StackMarketplace({ open, onClose }: StackMarketplaceProps) {
                   }}
                 >
                   Install with network access
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+        {disableConfirm && (
+          <div className="modal-backdrop" onClick={() => setDisableConfirm(null)}>
+            <div
+              ref={modalLayer}
+              className="modal ext-mcp-consent"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="stack-disable-title"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <h3 id="stack-disable-title">Disable {disableConfirm.name}?</h3>
+              <p>
+                This will also toggle off <strong>{disableConfirm.dependents.join(', ')}</strong>.
+                Do you want to continue?
+              </p>
+              <div className="modal-actions">
+                <button className="btn-text" onClick={() => setDisableConfirm(null)}>
+                  Cancel
+                </button>
+                <button
+                  className="btn"
+                  onClick={() => {
+                    const pending = disableConfirm
+                    setDisableConfirm(null)
+                    applyActiveChanges(new Set([pending.name, ...pending.dependents]), false)
+                  }}
+                >
+                  Continue
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+        {uninstallBlocked && (
+          <div className="modal-backdrop" onClick={() => setUninstallBlocked(null)}>
+            <div
+              ref={modalLayer}
+              className="modal ext-mcp-consent"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="stack-uninstall-blocked-title"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <h3 id="stack-uninstall-blocked-title">Cannot uninstall {uninstallBlocked.name}</h3>
+              <p>{uninstallBlocked.message}</p>
+              <div className="modal-actions">
+                <button className="btn" onClick={() => setUninstallBlocked(null)}>
+                  OK
                 </button>
               </div>
             </div>

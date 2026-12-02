@@ -369,6 +369,27 @@ export async function deleteWorkflow(name: string): Promise<void> {
   await check(await fetch(`/api/workflows/${encodeURIComponent(name)}`, { method: 'DELETE' }))
 }
 
+/** Download a finished run via the browser, under the file name the server gives
+ *  it: `zip` holds both its report (Markdown) and its full record (JSON). */
+export async function downloadRunExport(
+  runId: string,
+  format: 'zip' | 'md' | 'json' = 'zip',
+): Promise<void> {
+  const res = await check(
+    await fetch(`/api/runs/${encodeURIComponent(runId)}/export?format=${format}`),
+  )
+  const named = /filename="([^"]+)"/.exec(res.headers.get('Content-Disposition') ?? '')
+  const blob = await res.blob()
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = named ? named[1] : `run-${runId}.${format}`
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  URL.revokeObjectURL(url)
+}
+
 /** Download a workflow as a shareable <name>.workflow.yaml via the browser. */
 export async function exportWorkflow(name: string): Promise<void> {
   const res = await check(await fetch(`/api/workflows/${encodeURIComponent(name)}/export`))

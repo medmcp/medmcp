@@ -25,6 +25,7 @@ export const MODEL_LOGOS: Record<string, ModelLogo> = {
   gemma4: { src: google },
   // IBM's logo is one colour by design, so there is no colour file for it.
   'granite4.2': { src: ibm, mono: true },
+  medgemma2: { src: google },
   'mistral-small3.2': { src: mistral },
   'nemotron-3.5-lightning': { src: nvidia },
   'qwen3.8': { src: qwen },

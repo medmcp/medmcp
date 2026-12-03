@@ -8,6 +8,7 @@ Notable, user-visible changes to MedMCP. Format follows
 
 ### Added
 
+- Models: MedGemma 2 26B (Google's health model built on Gemma 4) can be chosen in the Models window. It is released under the Health AI Developer Foundations Terms of Use, which are shown for acceptance before the download starts.
 - Icon-only buttons show their name on hover and on keyboard focus.
 - Tool stacks: stack-level dependencies (`dependencies` field in the `org.medmcp.stack` image label or catalog) are auto-installed and enabled alongside dependent stacks, shown as `Requires: …` on stack cards, and guarded against circular dependencies, accidental disabling (with a confirmation to toggle off dependent stacks), and uninstalling while a dependent stack is installed.
 

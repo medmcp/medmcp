@@ -132,7 +132,7 @@ async def test_a_fresh_install_runs_the_default(ollama: FakeOllama) -> None:
         False,
     )
     others = [r for r in listing["models"] if not r["default"]]
-    assert len(others) == 6
+    assert len(others) == 7
     assert not any(r["downloaded"] or r["active"] or r["deletable"] for r in others)
     assert settings.local_model_name() == "muse-medmcp"
 
@@ -251,6 +251,19 @@ async def test_licence_is_asked_before_anything_is_downloaded(ollama: FakeOllama
 
     entry = await localmodels.select("nemotron-3.5-lightning", accept_license=True)
     assert entry["model"] == "medmcp-nemotron-3.5-lightning"
+
+
+async def test_medgemma2_is_the_26b_tag_behind_its_own_terms(ollama: FakeOllama) -> None:
+    """The library's ``latest`` is the 4B edge model; the catalog pins the 26B."""
+    with pytest.raises(localmodels.LicenseConsentRequiredError) as raised:
+        await localmodels.select("medgemma2")
+    assert raised.value.model.license == "Health AI Developer Foundations Terms of Use"
+    assert ollama.calls == []
+
+    entry = await localmodels.select("medgemma2", accept_license=True)
+    assert entry["model"] == "medmcp-medgemma2"
+    assert ollama.created["medmcp-medgemma2"]["from"] == "medgemma2:26b"
+    assert ollama.created["medmcp-medgemma2"]["parameters"] == {"num_ctx": 131_072}
 
 
 async def test_a_failed_download_leaves_the_previous_model_selected(ollama: FakeOllama) -> None:

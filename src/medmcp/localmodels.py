@@ -104,6 +104,17 @@ CATALOG: tuple[LocalModel, ...] = (
     LocalModel(
         "granite4.2", "Granite 4.2 30B", "IBM", "granite4.2:30b", "30B, dense", 17.7, "Apache 2.0"
     ),
+    # The 26B tag, not the library's default (``latest`` is the 4B edge model).
+    LocalModel(
+        "medgemma2",
+        "MedGemma 2 26B",
+        "Google",
+        "medgemma2:26b",
+        "26B, MoE (4B active)",
+        19.0,
+        "Health AI Developer Foundations Terms of Use",
+        license_ack=True,
+    ),
     LocalModel(
         "mistral-small3.2",
         "Mistral Small 3.2",

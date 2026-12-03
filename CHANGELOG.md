@@ -6,6 +6,8 @@ Notable, user-visible changes to MedMCP. Format follows
 
 ## Unreleased
 
+## 0.9.2 — 2026-12-03
+
 ### Added
 
 - Models: MedGemma 2 26B (Google's health model built on Gemma 4) can be chosen in the Models window. It is released under the Health AI Developer Foundations Terms of Use, which are shown for acceptance before the download starts.

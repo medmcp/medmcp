@@ -29,4 +29,5 @@ export const MODEL_LOGOS: Record<string, ModelLogo> = {
   'mistral-small3.2': { src: mistral },
   'nemotron-3.5-lightning': { src: nvidia },
   'qwen3.8': { src: qwen },
+  qwen4: { src: qwen },
 }

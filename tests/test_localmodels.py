@@ -132,7 +132,7 @@ async def test_a_fresh_install_runs_the_default(ollama: FakeOllama) -> None:
         False,
     )
     others = [r for r in listing["models"] if not r["default"]]
-    assert len(others) == 7
+    assert len(others) == 8
     assert not any(r["downloaded"] or r["active"] or r["deletable"] for r in others)
     assert settings.local_model_name() == "muse-medmcp"
 
@@ -161,7 +161,7 @@ async def test_selecting_downloads_prepares_and_records(ollama: FakeOllama) -> N
         "model": "medmcp-gemma4",
         "base": "gemma4:31b",
         "temperature": 1.0,
-        "thinking": "medium",
+        "thinking": "high",
         "num_ctx": localmodels.TARGET_NUM_CTX,
         "compact_threshold": int(localmodels.TARGET_NUM_CTX * localmodels.COMPACT_FRACTION),
     }
@@ -349,6 +349,19 @@ async def test_sync_adds_the_selection_and_leaves_the_default_entry_alone(
     assert selected.thinking == "off"
     assert selected.auto_compact_threshold == int(131_072 * localmodels.COMPACT_FRACTION)
     assert [p["name"] for p in cfg["providers"]] == ["ollama"]
+
+
+async def test_a_selection_recorded_at_medium_runs_at_the_one_level(
+    ollama: FakeOllama, tmp_path: Path
+) -> None:
+    """A selection from before 0.9.3 recorded "medium"; it is synced at the shared level."""
+    ollama.library["gemma4:31b"] = _info(capabilities=("completion", "tools", "thinking"))
+    entry = await localmodels.select("gemma4")
+    assert entry["thinking"] == settings.LOCAL_THINKING_LEVEL == "high"
+    settings.save_local_model({**entry, "thinking": "medium"})
+
+    cfg = synced_config(tmp_path)
+    assert cfg["models"][1]["thinking"] == "high"
 
 
 async def test_returning_to_the_default_restores_the_config(

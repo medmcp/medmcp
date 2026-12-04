@@ -15,7 +15,7 @@ services:
   llm:
     # The Ollama release this MedMCP release was tested with; bumped per release so
     # a pinned install stays put. Override with OLLAMA_IMAGE to try another.
-    image: ${OLLAMA_IMAGE:-ollama/ollama:0.40.17@sha256:ccc42bcd3d5fcf7ab0d532b300382154e1a4da56fc666bdb313b78ebdd912754}
+    image: ${OLLAMA_IMAGE:-ollama/ollama:0.40.21@sha256:8079c3b9ed3c128e1eb2f5f59157f5ad895b7050eb8a9fcd4c06f496b282c3fd}
     environment:
       # Keep the model resident in VRAM (-1) so it isn't evicted after the
       # 5-minute idle default and reloaded on the next prompt. Override with a
@@ -36,7 +36,7 @@ services:
     restart: unless-stopped
 
   llm-init:
-    image: ${OLLAMA_IMAGE:-ollama/ollama:0.40.17@sha256:ccc42bcd3d5fcf7ab0d532b300382154e1a4da56fc666bdb313b78ebdd912754}
+    image: ${OLLAMA_IMAGE:-ollama/ollama:0.40.21@sha256:8079c3b9ed3c128e1eb2f5f59157f5ad895b7050eb8a9fcd4c06f496b282c3fd}
     depends_on:
       llm:
         condition: service_healthy
@@ -60,7 +60,7 @@ services:
     restart: "no"
 
   llm-warmup:
-    image: ${OLLAMA_IMAGE:-ollama/ollama:0.40.17@sha256:ccc42bcd3d5fcf7ab0d532b300382154e1a4da56fc666bdb313b78ebdd912754}
+    image: ${OLLAMA_IMAGE:-ollama/ollama:0.40.21@sha256:8079c3b9ed3c128e1eb2f5f59157f5ad895b7050eb8a9fcd4c06f496b282c3fd}
     depends_on:
       llm:
         condition: service_healthy

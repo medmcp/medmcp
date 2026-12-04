@@ -6,6 +6,10 @@ Notable, user-visible changes to MedMCP. Format follows
 
 ## Unreleased
 
+### Fixed
+
+- Tool stacks: the medmcp-cohort card no longer promises Table 1, regression and survival, which are tools of medmcp-stats; it now names the dataset index.
+
 ## 0.9.3 — 2026-12-04
 
 ### Added

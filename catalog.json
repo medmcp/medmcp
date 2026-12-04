@@ -34,7 +34,7 @@
     {
       "name": "medmcp-cohort",
       "image": "medmcp-cohort:dev",
-      "description": "Clinical cohorts: read clinical tables, merge imaging biomarkers by subject and visit, select sub-cohorts with a CONSORT-style flow, Table 1, regression (incl. ordinal and mixed models) and survival, batch plans over many subjects.",
+      "description": "Imaging datasets and clinical cohorts: index a DICOM, NIfTI or BIDS folder and select series, read clinical tables, merge imaging biomarkers by subject and visit, select sub-cohorts with a CONSORT-style flow, batch plans over many subjects. Statistics are in medmcp-stats.",
       "gpu": false
     },
     {

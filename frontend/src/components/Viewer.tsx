@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useRef, useState, useMemo } from 'react'
-import { DRAG_MODE, Niivue, SHOW_RENDER, SLICE_TYPE } from '@niivue/niivue'
-import type { NVImage, NiiVueLocation } from '@niivue/niivue'
+import { DRAG_MODE, Niivue, NVImage, SHOW_RENDER, SLICE_TYPE } from '@niivue/niivue'
+import type { NiiVueLocation } from '@niivue/niivue'
 import { rawUrl } from '../api'
 import { getDraggedFilePath } from '../dragState'
 import { classify, isVolumePath } from '../fileKinds'
@@ -97,14 +97,22 @@ function routeThroughAtlasShader(vol: NVImage, maxId: number): boolean {
 // — so a remount is a buffer handoff rather than a quarter of a gigabyte of
 // gzip. Each entry is revalidated against the server, so a file the agent
 // rewrote in place is fetched again rather than shown stale.
+//
+// Downloads still running are shared the same way: a view remounted in the
+// middle of one (a panel resize) waits for it instead of starting it again,
+// which over a VPN would restart a wait of many seconds. A download nobody
+// waits for any more is stopped, so files clicked through do not go on
+// sharing the link with the one on screen.
 
 interface CachedVolume {
   /** The bytes to hand Niivue, inflated when `inflated` says so. */
   buffer: ArrayBuffer
   /** The server's ETag for the file these bytes came from. */
   etag: string
-  /** True once the gzip stream has been inflated, which also means Niivue must
-   *  be told the name without its `.gz`. */
+  /** True when a `.nii.gz` was inflated here, which also means Niivue must be
+   *  told the name without its `.gz`. A file that only travelled compressed
+   *  (`?gzip=1`, see compressInTransit) is kept as the file itself, and this
+   *  stays false. */
   inflated: boolean
 }
 
@@ -120,47 +128,46 @@ function cachedBytes(): number {
   return n
 }
 
-/** Inflate a gzip stream with the browser's own decompressor, or null when
- *  these bytes are not one.
- *
- *  Niivue inflates `.nii.gz` itself, with the same `DecompressionStream`, but it
- *  does so on every load — and the viewer reloads the same file on each resize
- *  and overlay change. Doing it here puts the result in the cache instead.
- *  Restricted to `.nii.gz` by the caller: Niivue picks its reader from the file
- *  name, so inflated bytes need a name to present them under, and `.mgz` or
- *  `.nrrd.gz` have none.
- *
- *  The chunks go into one buffer sized from gzip's own ISIZE footer rather than
- *  through `new Response(stream).arrayBuffer()`, which concatenates them: for
- *  the 515 MB test volume that measured 3.1 s against 4.0 s, same bytes out.
- *  ISIZE is only the true size modulo 4 GiB, so a mismatch falls back to the
- *  compressed bytes rather than to a half-filled buffer. */
-async function inflateGzip(bytes: ArrayBuffer): Promise<ArrayBuffer | null> {
-  if (typeof DecompressionStream === 'undefined' || bytes.byteLength < 18) return null
-  try {
-    const size = new DataView(bytes, bytes.byteLength - 4).getUint32(0, true)
-    const out = new Uint8Array(size)
-    const gz = new Response(bytes).body?.pipeThrough(new DecompressionStream('gzip'))
-    if (!gz) return null
-    const reader = gz.getReader()
-    let at = 0
-    for (;;) {
-      const { done, value } = await reader.read()
-      if (done) break
-      if (!value || at + value.length > size) {
-        await reader.cancel()
-        return null
-      }
-      out.set(value, at)
-      at += value.length
-    }
-    return at === size ? out.buffer : null
-  } catch {
-    // Truncated, or not gzip after all: leave the bytes alone and let Niivue
-    // fail on them with its own message.
-    return null
-  }
+/** How far a download has got: `done` bytes of `total`, which is null when
+ *  the size is not known in advance. */
+interface LoadProgress {
+  done: number
+  total: number | null
 }
+
+interface FetchOptions {
+  /** Stop waiting. The download itself goes on while another view waits for
+   *  it, and for a grace period after the last one left (see joinDownload). */
+  signal?: AbortSignal
+  onProgress?: (p: LoadProgress) => void
+  /** The base file of the view that wants these bytes (see abandonDownloads). */
+  owner?: string
+}
+
+interface Download {
+  url: string
+  promise: Promise<CachedVolume>
+  abort: AbortController
+  waiters: number
+  /** The base file of every view that waited for this download. */
+  owners: Set<string>
+  listeners: Set<(p: LoadProgress) => void>
+  progress: LoadProgress
+  /** The pending progress report: at most one per animation frame. */
+  raf: number
+  /** Stops the download once nobody has waited for it for DOWNLOAD_GRACE_MS. */
+  grace: number | null
+  settled: boolean
+}
+
+/** Running downloads by plain URL, the cache's key. */
+const downloads = new Map<string, Download>()
+
+/** How long a download nobody waits for keeps running. A remounted view
+ *  rejoins in the same commit; this is for a view that comes back later (a
+ *  PDF opened in between), and otherwise only a backstop: opening another
+ *  volume stops such downloads at once (abandonDownloads). */
+const DOWNLOAD_GRACE_MS = 10_000
 
 /** A file the server does not have (HTTP 404): deleted by a tool since the
  *  explorer listed it, or the absent half of a header/image pair. */
@@ -171,53 +178,441 @@ function failureReason(e: unknown): string {
   return e instanceof Error ? e.message : String(e)
 }
 
-/** The volume at *url*, from the cache when the server says it is still current.
- *  Throws an Error whose message is the reason, worded for the viewer.
- *
- *  One conditional GET does the revalidation and the download together: the
- *  server answers 304 while the ETag holds, where this used to cost a HEAD and
- *  then a second, full round trip. Without an entry of our own (a page reload)
- *  the request is `no-cache`, as every other fetch of a workspace file is: the
- *  browser revalidates whatever copy it kept, so that can be a 304 as well. */
-async function fetchVolume(url: string, gzipped: boolean): Promise<CachedVolume> {
-  const hit = volumeCache.get(url)
-  const r = await fetch(
+/** The volume at *url*, from the cache when the server says it is still
+ *  current, and from a download of it that is already running if there is one.
+ *  Throws an Error whose message is the reason, worded for the viewer, or the
+ *  signal's reason once `opts.signal` aborts. */
+function fetchVolume(url: string, gzipped: boolean, opts: FetchOptions = {}): Promise<CachedVolume> {
+  return joinDownload(downloads.get(url) ?? startDownload(url, gzipped), opts)
+}
+
+function startDownload(url: string, gzipped: boolean): Download {
+  const d = {
     url,
-    hit?.etag
-      ? { cache: 'no-store', headers: { 'If-None-Match': hit.etag } }
-      : { cache: 'no-cache' },
-  )
+    abort: new AbortController(),
+    waiters: 0,
+    owners: new Set<string>(),
+    listeners: new Set<(p: LoadProgress) => void>(),
+    progress: { done: 0, total: null },
+    raf: 0,
+    grace: null,
+    settled: false,
+  } as Omit<Download, 'promise'> as Download
+  d.promise = download(d, gzipped).finally(() => {
+    d.settled = true
+    if (downloads.get(url) === d) downloads.delete(url)
+    if (d.grace !== null) window.clearTimeout(d.grace)
+    if (d.raf) cancelAnimationFrame(d.raf)
+    if (downloads.size === 0) stopHeartbeat()
+  })
+  // It may fail after everyone left (it was stopped): not an unhandled rejection.
+  d.promise.catch(() => {})
+  downloads.set(url, d)
+  startHeartbeat()
+  return d
+}
+
+/** Wait for *d* on behalf of one view. Leaving, when it settles or
+ *  `opts.signal` aborts, ends this waiter's progress reports; when the last
+ *  waiter leaves a download that is still running, its grace timer starts. */
+function joinDownload(d: Download, opts: FetchOptions): Promise<CachedVolume> {
+  const { signal, onProgress, owner } = opts
+  if (signal?.aborted) return Promise.reject(signal.reason)
+  d.waiters++
+  if (owner) d.owners.add(owner)
+  if (d.grace !== null) {
+    window.clearTimeout(d.grace)
+    d.grace = null
+  }
+  if (onProgress) {
+    d.listeners.add(onProgress)
+    onProgress(d.progress)
+  }
+  return new Promise<CachedVolume>((resolve, reject) => {
+    const leave = () => {
+      signal?.removeEventListener('abort', onAbort)
+      if (onProgress) d.listeners.delete(onProgress)
+      d.waiters--
+      if (d.waiters === 0 && !d.settled) {
+        d.grace = window.setTimeout(() => cancelDownload(d), DOWNLOAD_GRACE_MS)
+      }
+    }
+    const onAbort = () => {
+      leave()
+      reject(signal?.reason)
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+    d.promise.then(
+      (v) => {
+        if (signal?.aborted) return
+        leave()
+        resolve(v)
+      },
+      (e: unknown) => {
+        if (signal?.aborted) return
+        leave()
+        reject(e)
+      },
+    )
+  })
+}
+
+function cancelDownload(d: Download): void {
+  if (downloads.get(d.url) === d) downloads.delete(d.url)
+  d.abort.abort()
+}
+
+/** Stop every download nobody waits for that no view of *owner* asked for.
+ *  Called as a view starts loading: opening another file frees the link for
+ *  it, while the view a resize remounts finds its own downloads still running. */
+function abandonDownloads(owner: string): void {
+  for (const d of [...downloads.values()]) {
+    if (d.waiters === 0 && !d.owners.has(owner)) cancelDownload(d)
+  }
+}
+
+function reportProgress(d: Download, done: number, total: number | null): void {
+  d.progress = { done, total }
+  if (d.raf || d.listeners.size === 0) return
+  d.raf = requestAnimationFrame(() => {
+    d.raf = 0
+    for (const listener of d.listeners) listener(d.progress)
+  })
+}
+
+/** The download itself: one conditional GET does the revalidation and the
+ *  transfer together. The server answers 304 while the ETag holds. Without an
+ *  entry of our own (a page reload) the request is `no-cache`, as every other
+ *  fetch of a workspace file is: the browser revalidates whatever copy it
+ *  kept, so that can be a 304 as well. A compressed transfer is not stored by
+ *  the browser: the next page asks for the plain file until it has measured
+ *  the link again. */
+async function download(d: Download, gzipped: boolean): Promise<CachedVolume> {
+  const hit = volumeCache.get(d.url)
+  const compress = compressInTransit(d.url)
+  const init: RequestInit = hit?.etag
+    ? { cache: 'no-store', headers: { 'If-None-Match': hit.etag } }
+    : { cache: compress ? 'no-store' : 'no-cache' }
+  const r = await fetch(compress ? `${d.url}?gzip=1` : d.url, { ...init, signal: d.abort.signal })
   if (hit && r.status === 304) {
-    volumeCache.delete(url)
-    volumeCache.set(url, hit)
+    volumeCache.delete(d.url)
+    volumeCache.set(d.url, hit)
     return hit
   }
   if (!r.ok) {
-    volumeCache.delete(url)
+    volumeCache.delete(d.url)
     if (r.status === 404) throw new MissingFileError('the file no longer exists')
     throw new Error(`the server answered HTTP ${r.status}`)
   }
-  const raw = await r.arrayBuffer()
+  const body = await readVolumeBody(r, gzipped, d)
   // Niivue reads the bytes from the buffer only while it has some; an empty one
   // would send it back to the network for a name that is not a URL.
-  if (raw.byteLength === 0) throw new Error('the file is empty')
-  const plain = gzipped ? await inflateGzip(raw) : null
-  const entry: CachedVolume = {
-    buffer: plain ?? raw,
-    etag: r.headers.get('etag') ?? '',
-    inflated: plain !== null,
-  }
+  if (body.buffer.byteLength === 0) throw new Error('the file is empty')
+  const entry: CachedVolume = { ...body, etag: r.headers.get('etag') ?? '' }
   // A stale entry for this URL goes either way; the new one is kept only if it
   // fits the budget on its own, evicting least recently used to make room.
-  volumeCache.delete(url)
+  volumeCache.delete(d.url)
   if (entry.buffer.byteLength > VOLUME_CACHE_BYTES) return entry
-  volumeCache.set(url, entry)
+  volumeCache.set(d.url, entry)
   while (volumeCache.size > 1 && cachedBytes() > VOLUME_CACHE_BYTES) {
     const oldest = volumeCache.keys().next().value
     if (oldest === undefined) break
     volumeCache.delete(oldest)
   }
   return entry
+}
+
+/** A byte count from a response header, or null when there is none. */
+function sizeHeader(r: Response, name: string): number | null {
+  const v = r.headers.get(name)?.trim()
+  return v && /^\d+$/.test(v) ? Number(v) : null
+}
+
+/** Bytes appended into one buffer: sized up front when the size is known,
+ *  doubled when it was not (or was wrong), trimmed at the end. Collecting the
+ *  chunks with `Response.arrayBuffer()` instead concatenates them into a second
+ *  copy: for the 515 MB test volume that measured 4.0 s against 3.1 s. */
+class ByteSink {
+  private buf: Uint8Array<ArrayBuffer>
+  length = 0
+
+  constructor(capacity: number) {
+    this.buf = new Uint8Array(capacity)
+  }
+
+  push(chunk: Uint8Array): void {
+    if (this.length + chunk.length > this.buf.length) {
+      this.resize(Math.max(this.buf.length * 2, this.length + chunk.length))
+    }
+    this.buf.set(chunk, this.length)
+    this.length += chunk.length
+  }
+
+  reserve(capacity: number): void {
+    if (capacity > this.buf.length) this.resize(capacity)
+  }
+
+  view(): Uint8Array {
+    return this.buf.subarray(0, this.length)
+  }
+
+  bytes(): ArrayBuffer {
+    return this.length === this.buf.length ? this.buf.buffer : this.buf.buffer.slice(0, this.length)
+  }
+
+  private resize(capacity: number): void {
+    const next = new Uint8Array(capacity)
+    next.set(this.view())
+    this.buf = next
+  }
+}
+
+/** The size of the whole NIfTI-1 or NIfTI-2 file whose header *head* starts
+ *  with (either byte order): `vox_offset` plus the voxel data. Null when the
+ *  header is not one or the size is implausible; it only sizes a buffer, which
+ *  grows when the file turns out longer. */
+function niftiByteLength(head: Uint8Array): number | null {
+  if (head.length < 348) return null
+  const v = new DataView(head.buffer, head.byteOffset, head.byteLength)
+  for (const le of [true, false]) {
+    const hdrSize = v.getInt32(0, le)
+    let bitpix: number
+    let offset: number
+    const dims: number[] = []
+    if (hdrSize === 348) {
+      bitpix = v.getInt16(72, le)
+      offset = v.getFloat32(108, le)
+      for (let i = 0; i < 8; i++) dims.push(v.getInt16(40 + 2 * i, le))
+    } else if (hdrSize === 540 && head.length >= 540) {
+      bitpix = v.getInt16(14, le)
+      offset = Number(v.getBigInt64(168, le))
+      for (let i = 0; i < 8; i++) dims.push(Number(v.getBigInt64(16 + 8 * i, le)))
+    } else {
+      continue
+    }
+    let voxels = 1
+    for (let i = 1; i <= Math.min(Math.max(dims[0], 1), 7); i++) voxels *= Math.max(dims[i], 1)
+    const size = offset + Math.ceil((voxels * bitpix) / 8)
+    // 8 GiB is beyond what a browser allocates in one buffer anyway.
+    return bitpix > 0 && offset >= 348 && Number.isSafeInteger(size) && size <= 2 ** 33 ? size : null
+  }
+  return null
+}
+
+/** Inflate the gzip stream *reader* delivers (its first chunk already read),
+ *  passing the output to *onOut* as it comes. The read loop hands each chunk to
+ *  the decompressor without waiting for it to be inflated, so a slow link and
+ *  the inflate overlap instead of following one another.
+ *
+ *  Niivue reads a `.nii.gz` with this same DecompressionStream, so a stream
+ *  rejected here (truncated, corrupt, data after the end) would fail there
+ *  too: it is reported as unreadable, and the rest of it is not downloaded. */
+async function inflateStream(
+  reader: ReadableStreamDefaultReader<Uint8Array<ArrayBuffer>>,
+  first: Uint8Array<ArrayBuffer>,
+  onWire: (n: number) => void,
+  onOut: (chunk: Uint8Array) => void,
+): Promise<void> {
+  const ds = new DecompressionStream('gzip')
+  const writer = ds.writable.getWriter()
+  const out = ds.readable.getReader()
+  const drain = (async () => {
+    for (;;) {
+      const next = await out.read().catch(() => {
+        throw new Error('not a readable volume')
+      })
+      if (next.done) return
+      onOut(next.value)
+    }
+  })()
+  let failed = false
+  drain.catch(() => {
+    failed = true
+    reader.cancel().catch(() => {})
+  })
+  try {
+    let chunk: Uint8Array<ArrayBuffer> | undefined = first
+    while (chunk && !failed) {
+      onWire(chunk.length)
+      writer.write(chunk).catch(() => {})
+      const next: ReadableStreamReadResult<Uint8Array<ArrayBuffer>> = await reader.read()
+      chunk = next.done ? undefined : next.value
+    }
+    writer.close().catch(() => {})
+  } catch (e) {
+    // The download failed: the inflate ends with it.
+    writer.abort(e).catch(() => {})
+    throw e
+  }
+  await drain
+}
+
+/** The response body as Niivue will read it, with progress reported on *d*.
+ *
+ *  A `.nii.gz` is inflated while it arrives rather than after: Niivue would
+ *  otherwise inflate it itself on every remount, and doing it after the last
+ *  byte put 3.1–4 s (the 235 MB test CT) on top of the transfer. It is
+ *  restricted to `.nii.gz` by the caller: Niivue picks its reader from the file
+ *  name, so inflated bytes need a name to present them under, and `.mgz` or
+ *  `.nrrd.gz` have none. A body the server compressed for the trip
+ *  (`X-Decoded-Length`) is inflated back into the file it was. */
+async function readVolumeBody(
+  r: Response,
+  gzipped: boolean,
+  d: Download,
+): Promise<{ buffer: ArrayBuffer; inflated: boolean }> {
+  const reader = r.body?.getReader()
+  const first = reader ? await reader.read() : null
+  if (!reader || !first || first.done) return { buffer: new ArrayBuffer(0), inflated: false }
+  const decodedTotal = sizeHeader(r, 'x-decoded-length')
+  // Under a Content-Encoding, Content-Length counts bytes this code never sees.
+  const encoded = r.headers.has('content-encoding')
+  const wireTotal = encoded ? null : sizeHeader(r, 'content-length')
+  const rate = new RateWindow()
+  let wire = 0
+  const onWire = (n: number) => {
+    wire += n
+    rate.add(n)
+    if (decodedTotal === null) reportProgress(d, wire, wireTotal)
+  }
+  let body: { buffer: ArrayBuffer; inflated: boolean }
+  if (decodedTotal !== null) {
+    const sink = new ByteSink(decodedTotal)
+    await inflateStream(reader, first.value, onWire, (chunk) => {
+      if (sink.length + chunk.length > decodedTotal) throw new Error('the file changed while it was sent')
+      sink.push(chunk)
+      reportProgress(d, sink.length, decodedTotal)
+    })
+    if (sink.length < decodedTotal) throw new Error('the download was cut off')
+    body = { buffer: sink.bytes(), inflated: false }
+  } else if (
+    gzipped &&
+    first.value[0] === 0x1f &&
+    first.value[1] === 0x8b &&
+    typeof DecompressionStream !== 'undefined'
+  ) {
+    const sink = new ByteSink(1 << 16)
+    let sized = false
+    await inflateStream(reader, first.value, onWire, (chunk) => {
+      sink.push(chunk)
+      // 540 bytes hold either NIfTI header; the size it gives saves growing
+      // the buffer by doubling, which costs a copy each time.
+      if (!sized && sink.length >= 540) {
+        sized = true
+        sink.reserve(niftiByteLength(sink.view()) ?? (wireTotal ?? 0) * 3)
+      }
+    })
+    body = { buffer: sink.bytes(), inflated: true }
+  } else {
+    // Stored as it is, including a `.nii.gz` that is not gzip after all:
+    // Niivue then reads it under its own name, as it did before.
+    const sink = new ByteSink(wireTotal ?? 1 << 20)
+    let chunk: Uint8Array<ArrayBuffer> | undefined = first.value
+    while (chunk) {
+      sink.push(chunk)
+      onWire(chunk.length)
+      const next: ReadableStreamReadResult<Uint8Array<ArrayBuffer>> = await reader.read()
+      chunk = next.done ? undefined : next.value
+    }
+    body = { buffer: sink.bytes(), inflated: false }
+  }
+  recordLinkRate(rate.rate(), decodedTotal === null && !body.inflated && !encoded)
+  return body
+}
+
+// ── Link speed ───────────────────────────────────────────────────
+//
+// An uncompressed volume can be asked for gzip-compressed (`?gzip=1`, see
+// server.py `get_raw`). That pays only on a link slower than both the server's
+// compression and the browser's inflate, whatever the ratio: measured, zlib
+// level 1 takes in 82 MB/s on one server core (EPYC 7413), and Node 24's
+// DecompressionStream puts out 116 MB/s; COMPRESS_BELOW keeps a margin under
+// the lower. Over 20 MB/s a 515 MB raw CT then arrives in 12 s, not 26 s. On
+// localhost, where the link carries 800 MB/s, the same file would take 6 s
+// instead of 0.6 s, so compression is asked for only once a download in this
+// page has shown the link to be slow; until then every file travels as
+// stored, as it always did.
+//
+// Only a download that is neither inflated here nor sent compressed measures
+// the link: inflating runs on this thread and paces the reads, so those give a
+// lower bound at most. The measured stretch restarts after a main-thread stall
+// (the reads around it bunch up) and while another volume downloads alongside.
+
+/** The suffixes server.py `_RAW_VOLUME_SUFFIXES` compresses on request. */
+const RAW_VOLUME_EXT = /\.(nii|mgh|img|v16)$/i
+/** Link speed (bytes/s) below which an uncompressed volume travels compressed. */
+const COMPRESS_BELOW = 60e6
+/** Shorter stretches measure the round trip more than the link. */
+const SAMPLE_MIN_BYTES = 8e6
+const HEARTBEAT_MS = 20
+/** A heartbeat this much later than due means the main thread was busy. */
+const STALL_MS = 50
+
+/** The link speed in bytes/s, null until a download in this page measured it. */
+let linkRate: number | null = null
+let stallEpoch = 0
+let heartbeat: number | null = null
+
+function compressInTransit(url: string): boolean {
+  return (
+    linkRate !== null &&
+    linkRate < COMPRESS_BELOW &&
+    RAW_VOLUME_EXT.test(url) &&
+    typeof DecompressionStream !== 'undefined'
+  )
+}
+
+/** Count main-thread stalls while downloads run (see RateWindow). */
+function startHeartbeat(): void {
+  if (heartbeat !== null) return
+  let last = performance.now()
+  heartbeat = window.setInterval(() => {
+    const now = performance.now()
+    if (now - last > HEARTBEAT_MS + STALL_MS) stallEpoch++
+    last = now
+  }, HEARTBEAT_MS)
+}
+
+function stopHeartbeat(): void {
+  if (heartbeat === null) return
+  window.clearInterval(heartbeat)
+  heartbeat = null
+}
+
+/** The bytes one download received over its latest stretch without a
+ *  main-thread stall and without another volume downloading alongside. */
+class RateWindow {
+  private epoch = stallEpoch
+  private start = 0
+  private last = 0
+  private bytes = 0
+
+  add(n: number): void {
+    const now = performance.now()
+    if (this.start === 0 || this.epoch !== stallEpoch || downloads.size > 1) {
+      // This chunk arrived before `now`, so it only opens the stretch.
+      this.epoch = stallEpoch
+      this.start = now
+      this.bytes = 0
+    } else {
+      this.bytes += n
+    }
+    this.last = now
+  }
+
+  /** Bytes/s over the stretch, or null when it is too short to tell. */
+  rate(): number | null {
+    const seconds = (this.last - this.start) / 1000
+    return this.bytes >= SAMPLE_MIN_BYTES && seconds > 0 ? this.bytes / seconds : null
+  }
+}
+
+/** Fold a finished download's rate into the estimate. An exact one replaces
+ *  it; a lower bound can only raise it, and says nothing without one. */
+function recordLinkRate(rate: number | null, exact: boolean): void {
+  if (rate === null) return
+  if (exact) linkRate = rate
+  else if (linkRate !== null && rate > linkRate) linkRate = rate
 }
 
 /** A header/image pair (`.hdr` + `.img`), in any letter case. */
@@ -244,14 +639,15 @@ function pairSiblingNames(name: string): string[] {
  *  the volume cache, and the sibling is looked for under each case it may have. */
 async function fetchPair(
   path: string,
+  opts: FetchOptions,
 ): Promise<{ hdrName: string; hdr: CachedVolume; img: CachedVolume }> {
   const name = path.split('/').pop() ?? path
   const dir = path.slice(0, path.length - name.length)
-  const own = await fetchVolume(rawUrl(path), false)
+  const own = await fetchVolume(rawUrl(path), false, opts)
   const candidates = pairSiblingNames(name)
   for (const candidate of candidates) {
     try {
-      const sibling = await fetchVolume(rawUrl(dir + candidate), false)
+      const sibling = await fetchVolume(rawUrl(dir + candidate), false, opts)
       return /\.hdr$/i.test(name)
         ? { hdrName: name, hdr: own, img: sibling }
         : { hdrName: candidate, hdr: sibling, img: own }
@@ -262,74 +658,77 @@ async function fetchPair(
   throw new Error(`${candidates[0]} is missing`)
 }
 
-/** Load *path* into `nv` as the base volume (replace = true) or as an added
- *  overlay, from the volume cache. Niivue takes the file type from `name`.
- *  Returns the file's ETag ('' when unknown), which changes when a tool
- *  rewrites the file; a header/image pair returns both files' ETags. Throws an Error whose message is the reason, worded for
- *  the viewer. */
-async function loadVolume(
-  nv: Niivue,
-  path: string,
-  opts: { opacity?: number; replace: boolean },
-): Promise<string> {
-  const name = path.split('/').pop() ?? path
-  const before = opts.replace ? 0 : nv.volumes.length
-  const etag = await addVolume(nv, path, name, opts)
-  // Niivue reports some unreadable files by adding nothing rather than throwing.
-  if (nv.volumes.length !== before + 1) throw new Error('not a readable volume')
-  return etag
+/** A volume file as Niivue will read it: the format comes from `name`, and a
+ *  header/image pair carries its image half separately. */
+interface VolumeFile {
+  name: string
+  buffer: ArrayBuffer
+  imgBuffer?: ArrayBuffer
+  /** The file's ETag ('' when unknown), which changes when a tool rewrites
+   *  the file; a header/image pair has both files' ETags. */
+  etag: string
 }
 
-/** `addVolumeFromUrl`, with Niivue's parser errors (a trace of its own
- *  internals, for a truncated or mislabelled file) replaced by one reason. */
-async function addParsedVolume(
-  nv: Niivue,
-  options: Parameters<Niivue['addVolumeFromUrl']>[0],
-): Promise<void> {
+/** The bytes of the volume at *path*, from the volume cache. Throws an Error
+ *  whose message is the reason, worded for the viewer. */
+async function fetchVolumeFile(path: string, opts: FetchOptions): Promise<VolumeFile> {
+  const name = path.split('/').pop() ?? path
+  if (PAIR_EXT.test(name)) {
+    const { hdrName, hdr, img } = await fetchPair(path, opts)
+    // Rewriting either file makes it another image.
+    const etag = hdr.etag && img.etag ? `${hdr.etag} ${img.etag}` : ''
+    return { name: hdrName, buffer: hdr.buffer, imgBuffer: img.buffer, etag }
+  }
+  const entry = await fetchVolume(rawUrl(path), /\.nii\.gz$/i.test(name), opts)
+  const as = entry.inflated ? name.replace(/\.gz$/i, '') : name
+  return { name: as, buffer: entry.buffer, etag: entry.etag }
+}
+
+/** Parse *file* into an image that is not on screen yet, so the caller can set
+ *  its window, frame or style before its one GPU upload (see showVolumes).
+ *
+ *  Niivue reads `buffer` straight through and takes the format from `name`,
+ *  leaving `url` as a label: no Blob copy, no object URL, and no fetch of it.
+ *  Its parser copies the voxels, so the cached buffer is never modified. A
+ *  pair's image half is taken as a URL only, so the bytes held here are lent
+ *  to it as an object URL for the length of the parse. Niivue's parser errors
+ *  (a trace of its own internals, for a truncated or mislabelled file) become
+ *  one reason. */
+async function parseVolume(file: VolumeFile, signal?: AbortSignal): Promise<NVImage> {
+  signal?.throwIfAborted()
+  const imgUrl = file.imgBuffer ? URL.createObjectURL(new Blob([file.imgBuffer])) : undefined
   try {
-    await nv.addVolumeFromUrl(options)
+    const vol = await NVImage.loadFromUrl({
+      url: file.name,
+      name: file.name,
+      buffer: file.buffer,
+      urlImgData: imgUrl,
+    })
+    if (vol.hdr && vol.img) return vol
+  } catch {
+    // reported below
+  } finally {
+    if (imgUrl) URL.revokeObjectURL(imgUrl)
+  }
+  throw new Error('not a readable volume')
+}
+
+/** Put *base*, and *overlay* over it, on screen. Niivue's `addVolume` uploads
+ *  every volume it holds to the GPU again (texture, orientation pass and the
+ *  3D render's gradient), so the base goes
+ *  in as a plain list entry and only the last volume through `addVolume`: one
+ *  upload for both. Skipping `addVolumeFromUrl` skips only its record of the
+ *  options for saving a document and URL lookups, which this viewer does not
+ *  use. */
+function showVolumes(nv: Niivue, base: NVImage, overlay?: NVImage): void {
+  try {
+    nv.volumes = overlay ? [base] : []
+    nv.addVolume(overlay ?? base)
   } catch {
     throw new Error('not a readable volume')
   }
-}
-
-async function addVolume(
-  nv: Niivue,
-  path: string,
-  name: string,
-  opts: { opacity?: number; replace: boolean },
-): Promise<string> {
-  if (PAIR_EXT.test(name)) {
-    const { hdrName, hdr, img } = await fetchPair(path)
-    // Niivue takes the paired image as a URL only, so the bytes held here are
-    // lent to it as an object URL for the length of the load.
-    const imgUrl = URL.createObjectURL(new Blob([img.buffer]))
-    try {
-      if (opts.replace) nv.volumes = []
-      await addParsedVolume(nv, {
-        url: hdrName,
-        name: hdrName,
-        buffer: hdr.buffer,
-        urlImgData: imgUrl,
-        opacity: opts.opacity ?? 1,
-      })
-    } finally {
-      URL.revokeObjectURL(imgUrl)
-    }
-    // Rewriting either file makes it another image.
-    return hdr.etag && img.etag ? `${hdr.etag} ${img.etag}` : ''
-  }
-  const entry = await fetchVolume(rawUrl(path), /\.nii\.gz$/i.test(name))
-  // Niivue reads `buffer` straight through and takes the format from `name`,
-  // leaving `url` as a label — no Blob copy, no object URL, and no fetch of it.
-  // `loadVolumes` cannot be used for this: it rebuilds its own options object
-  // and drops `buffer` on the way (Niivue 0.69), so the base volume is cleared
-  // and added instead. On this path the instance is always a fresh one with no
-  // volumes, but the contract should not depend on that.
-  const as = entry.inflated ? name.replace(/\.gz$/i, '') : name
-  if (opts.replace) nv.volumes = []
-  await addParsedVolume(nv, { url: as, name: as, buffer: entry.buffer, opacity: opts.opacity ?? 1 })
-  return entry.etag
+  // Niivue reports some unreadable files by adding nothing rather than throwing.
+  if (nv.volumes.length !== (overlay ? 2 : 1)) throw new Error('not a readable volume')
 }
 
 /** What the loaded overlay turned out to be — derived from its data once. */
@@ -461,7 +860,9 @@ function keepCrosshairOnScreen(nv: Niivue): void {
  *  blends ids into colours no label has — so a label overlay pins nearest. */
 function applyViewerSettings(nv: Niivue, s: ViewerSettings, labelOverlay: boolean): void {
   nv.setInterpolation(s.interpolation === 'nearest' || labelOverlay)
-  nv.setRadiologicalConvention(s.radiological)
+  // Not setRadiologicalConvention(): it uploads every volume to the GPU again
+  // for a flag Niivue only reads when drawing, and the draw below is enough.
+  nv.opts.isRadiologicalConvention = s.radiological
   nv.setSliceType(SLICE_TYPE_BY_PLANE[s.slicePlane])
   // In millimetres, re-derived after each draw (keepCrosshairOnScreen): any
   // width above 0 turns it on, and the draw below corrects it.
@@ -555,8 +956,14 @@ function resetView(nv: Niivue): void {
 
 // ── Overlay styling ──────────────────────────────────────────────
 
-/** Read what the loaded overlay is, once, from its data. */
-async function describeOverlay(vol: NVImage, path: string, forcedKind: OverlayKind | null): Promise<OverlayInfo> {
+/** Read what the loaded overlay is, once, from its data. A 4D label map's
+ *  counts are for *frame*, the one on screen. */
+async function describeOverlay(
+  vol: NVImage,
+  path: string,
+  forcedKind: OverlayKind | null,
+  frame: number,
+): Promise<OverlayInfo> {
   const hdr = vol.hdr
   const img = vol.img ?? new Uint8Array()
   const dims: [number, number, number] = [hdr?.dims[1] ?? 1, hdr?.dims[2] ?? 1, hdr?.dims[3] ?? 1]
@@ -577,7 +984,7 @@ async function describeOverlay(vol: NVImage, path: string, forcedKind: OverlayKi
   let maxLabel = 0
   let exactColors = true
   if (kind === 'label') {
-    stats = labelStats(img, dims)
+    stats = labelStats(img, dims, frame)
     maxLabel = stats.length ? stats[stats.length - 1].id : Math.ceil(vol.global_max ?? 1)
     // A 4D label map (a cine segmentation) is counted one frame at a time, but
     // the colour table must cover every id in every frame.
@@ -633,9 +1040,19 @@ function defaultThreshold(info: OverlayInfo): number {
   return info.robustMin
 }
 
-/** Apply the overlay's styling (kind, colormap, threshold, isolation, visibility)
- *  to the loaded overlay volume. Re-run on every state change. */
-function styleOverlay(nv: Niivue, ov: OverlayVol, state: OverlayState): void {
+/** What in an overlay's state decides how it is drawn, as one key. */
+function styleKey(state: OverlayState): string {
+  const isolate = state.isolate ? state.isolate.join(',') : '-'
+  return [state.opacity, state.hidden, state.colormap, state.threshold, isolate].join('|')
+}
+
+/** Style the overlay image (kind, colormap, threshold, isolation, visibility)
+ *  after *state*, on the image alone: it may not be on screen yet. Returns
+ *  false, touching nothing, when nothing that decides the style changed. */
+function setOverlayStyle(ov: OverlayVol, state: OverlayState): boolean {
+  const key = styleKey(state)
+  if (key === ov.styleKey) return false
+  ov.styleKey = key
   const { vol, info } = ov
   if (info.kind === 'label') {
     // Opaque background entry only on the atlas route: the generic fallback
@@ -668,7 +1085,14 @@ function styleOverlay(nv: Niivue, ov: OverlayVol, state: OverlayState): void {
     vol.cal_max = Math.max(info.robustMax, vol.cal_min + 1e-6)
   }
   vol.opacity = state.hidden ? 0 : state.opacity
-  nv.updateGLVolume()
+  return true
+}
+
+/** Restyle the overlay on screen after *state*. Re-run on every state change,
+ *  but the GPU upload that shows a new style (every volume again, see
+ *  showVolumes) happens only when the style changed. */
+function styleOverlay(nv: Niivue, ov: OverlayVol, state: OverlayState): void {
+  if (setOverlayStyle(ov, state)) nv.updateGLVolume()
 }
 
 // ── Readout ──────────────────────────────────────────────────────
@@ -716,6 +1140,8 @@ type OverlayVol = {
   raw: NonNullable<NVImage['img']>
   /** The isolation `vol.img` currently reflects ('' = none). */
   isolateKey: string
+  /** The style `vol` currently has (see styleKey; '' = not styled yet). */
+  styleKey: string
 }
 
 /** A copy of *raw* with every id not in *keep* set to 0 (background). */
@@ -732,6 +1158,45 @@ function maskLabels(
     out[i] = v > 0 && v < table.length && table[v] === 1 ? v : 0
   }
   return out
+}
+
+/** The overlay *state* names, read, described and styled but not yet on
+ *  screen, so that it reaches the GPU once (see showVolumes). A 4D overlay
+ *  starts on the base's frame, *baseFrame*, or its own last one. */
+async function prepareOverlay(
+  state: OverlayState,
+  baseFrame: number,
+  opts: FetchOptions,
+): Promise<OverlayVol> {
+  const vol = await parseVolume(await fetchVolumeFile(state.path, opts), opts.signal)
+  const frames = vol.nFrame4D ?? 1
+  if (frames > 1) vol.frame4D = Math.min(baseFrame, frames - 1)
+  const info = await describeOverlay(vol, state.path, state.kind, vol.frame4D ?? 0)
+  const loaded: OverlayVol = {
+    path: state.path,
+    vol,
+    info,
+    raw: vol.img ?? new Uint8Array(),
+    isolateKey: '',
+    styleKey: '',
+  }
+  setOverlayStyle(loaded, state)
+  return loaded
+}
+
+/** A download the loading cover reports on. */
+type CoverProgress = { what: 'volume' | 'overlay' } & LoadProgress
+
+/** The text on the loading cover: what is loading and, during a download, how
+ *  much of it has arrived, in decimal megabytes as file sizes are given. */
+function loadingLabel(progress: CoverProgress | null): string {
+  if (!progress) return 'Loading volume…'
+  const what = progress.what === 'overlay' ? 'Loading overlay…' : 'Loading volume…'
+  if (progress.done === 0) return what
+  const mb = (n: number) => (n >= 10e6 ? Math.round(n / 1e6) : (n / 1e6).toFixed(1))
+  return progress.total
+    ? `${what} ${mb(progress.done)} of ${mb(progress.total)} MB`
+    : `${what} ${mb(progress.done)} MB`
 }
 
 /**
@@ -770,6 +1235,7 @@ function VolumeView({
   // state back to "none", and the pass that follows must not wipe either message.
   const [overlayError, setOverlayError] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
+  const [progress, setProgress] = useState<CoverProgress | null>(null)
   const [dragOver, setDragOver] = useState(false)
   const [readout, setReadout] = useState<Readout | null>(null)
   const [win, setWin] = useState<{ min: number; max: number } | null>(null)
@@ -896,6 +1362,8 @@ function VolumeView({
   // address.
   const overlayOpRef = useRef<Promise<void>>(Promise.resolve())
   const overlayVolRef = useRef<OverlayVol | null>(null)
+  // Aborted when the view goes, so its downloads and parses stop waiting.
+  const mountAbortRef = useRef<AbortController | null>(null)
 
   /** Read position, intensity and label under the pointer — what a reader
    *  expects from a status bar, where Niivue itself only reports the crosshair
@@ -981,6 +1449,18 @@ function VolumeView({
     if (p) sampleAt(p.x, p.y)
   }, [path, sampleAt])
 
+  /** Say the overlay *state* named could not be shown, and fall back to none;
+   *  unless a newer choice superseded it, whose own pass reports its outcome. */
+  const reportOverlayFailure = useCallback(
+    (state: OverlayState, e: unknown) => {
+      if (overlayRef.current.path !== state.path) return
+      const name = state.path.split('/').pop() ?? state.path
+      setOverlayError(`Could not load overlay ${name}: ${failureReason(e)}`)
+      onOverlayChangeRef.current({ ...EMPTY_OVERLAY, base: path })
+    },
+    [path],
+  )
+
   /** Bring the overlaid volume in line with the latest overlay state: load a
    *  new file (or remove the old one), re-read it when the kind was overridden,
    *  otherwise just restyle. Idempotent, so it can run after every change. */
@@ -1006,24 +1486,27 @@ function VolumeView({
         // A new attempt replaces the message of the last one. Not cleared when
         // there is no path: that is also the pass a failure itself triggers.
         setOverlayError(null)
-        await loadVolume(nv, state.path, { opacity: state.opacity, replace: false })
-        const vol = nv.volumes[nv.volumes.length - 1]
-        const info = await describeOverlay(vol, state.path, state.kind)
+        // Read and styled before it is added, so it reaches the GPU once.
+        const loaded = await prepareOverlay(state, nv.volumes[0].frame4D ?? 0, {
+          signal: mountAbortRef.current?.signal,
+          owner: path,
+        })
         // The instance may have been torn down, or the request superseded,
         // while the data was being read; a later chained call handles the rest.
         if (nvRef.current !== nv || overlayRef.current.path !== state.path) return
-        const loaded: OverlayVol = {
-          path: state.path,
-          vol,
-          info,
-          raw: vol.img ?? new Uint8Array(),
-          isolateKey: '',
+        // The state may have moved on meanwhile (an opacity drag).
+        setOverlayStyle(loaded, overlayRef.current)
+        try {
+          nv.addVolume(loaded.vol)
+        } catch {
+          throw new Error('not a readable volume')
         }
-        styleOverlay(nv, loaded, overlayRef.current)
+        if (nv.volumes.length !== 2) throw new Error('not a readable volume')
         overlayVolRef.current = loaded
         setOverlayVol(loaded)
-        // A 4D overlay joins the base on its current frame.
-        if ((vol.nFrame4D ?? 1) > 1) applyFrame(frameRef.current)
+        // A 4D overlay joins the base on its current frame: free when it
+        // started there, one upload if the base moved on while it loaded.
+        if ((loaded.vol.nFrame4D ?? 1) > 1) applyFrame(frameRef.current)
       }
       // The overlay set changed: a label map pins nearest sampling.
       nv.setInterpolation(
@@ -1043,13 +1526,9 @@ function VolumeView({
       overlayVolRef.current = null
       setOverlayVol(null)
       nv.setInterpolation(settingsRef.current.interpolation === 'nearest')
-      // Superseded by a newer choice: that one's own pass reports its outcome.
-      if (overlayRef.current.path !== state.path) return
-      const name = state.path.split('/').pop() ?? state.path
-      setOverlayError(`Could not load overlay ${name}: ${failureReason(e)}`)
-      onOverlayChangeRef.current({ ...EMPTY_OVERLAY, base: path })
+      reportOverlayFailure(state, e)
     }
-  }, [path, applyFrame])
+  }, [path, applyFrame, reportOverlayFailure])
 
   // Base volume: one Niivue instance per mounted view (remounted via key on
   // path change, and on resize-settle), so overlay state always starts clean.
@@ -1109,6 +1588,21 @@ function VolumeView({
     let cancelled = false
     // The base file's validator, for the zoom/pan memory (see lastViewByPath).
     let baseEtag = ''
+    const abort = new AbortController()
+    mountAbortRef.current = abort
+    const { signal } = abort
+    // The download starts before the canvas is set up, so the two overlap.
+    // It joins a running download of the file (counting as its waiter at
+    // once) before downloads nobody waits for any more are stopped, so the
+    // overlay of the file closed is not stopped when it is the one opened.
+    const baseFile = fetchVolumeFile(path, {
+      signal,
+      owner: path,
+      onProgress: (p) => setProgress({ what: 'volume', ...p }),
+    })
+    // Awaited below; a failure before then must not count as unhandled.
+    baseFile.catch(() => {})
+    abandonDownloads(path)
     const load = async () => {
       setLoading(true)
       setLoadError(null)
@@ -1141,38 +1635,76 @@ function VolumeView({
           rightButton: DRAG_MODE.contrast,
           centerButton: DRAG_MODE.pan,
         })
-        // Niivue streams the download/inflate, but parsing the volume and the
-        // initial WebGL upload + 3D render run synchronously on the main thread
-        // — a big volume briefly freezes the tab. Yield a frame here so the
-        // loading overlay actually paints before that blocking work starts,
-        // instead of the viewer just appearing hung.
+        const file = await baseFile
+        if (cancelled) return
+        baseEtag = file.etag
+        setProgress(null)
+        // Parsing the volume and its WebGL upload + first 3D render run
+        // synchronously on the main thread — a big volume briefly freezes the
+        // tab. Yield a frame here so the loading cover paints before that
+        // blocking work starts, instead of the viewer just appearing hung.
         await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
         if (cancelled) return
-        baseEtag = await loadVolume(nv, path, { replace: true })
-        if (cancelled) return
-        applyViewerSettings(nv, settingsRef.current, overlayVolRef.current?.info.kind === 'label')
-        const base = nv.volumes[0]
+        const base = await parseVolume(file, signal)
         const hdr = base.hdr
         const gmin = base.global_min ?? 0
         const gmax = base.global_max ?? 1
-        setBaseInfo({
-          dims: [hdr?.dims[1] ?? 0, hdr?.dims[2] ?? 0, hdr?.dims[3] ?? 0],
-          pixDims: [hdr?.pixDims[1] ?? 1, hdr?.pixDims[2] ?? 1, hdr?.pixDims[3] ?? 1],
+        const info = {
+          dims: [hdr?.dims[1] ?? 0, hdr?.dims[2] ?? 0, hdr?.dims[3] ?? 0] as [number, number, number],
+          pixDims: [hdr?.pixDims[1] ?? 1, hdr?.pixDims[2] ?? 1, hdr?.pixDims[3] ?? 1] as [number, number, number],
           min: gmin,
           max: gmax,
           robustMin: base.robust_min ?? base.cal_min ?? gmin,
           robustMax: base.robust_max ?? base.cal_max ?? gmax,
           frames: base.nFrame4D ?? 1,
           isCT: looksLikeCT(gmin, gmax),
-        })
-        // A window chosen before the rebuild (or the last time this file was
-        // open) takes precedence over the header's.
+        }
+        // What changes how the base is drawn is set before its one GPU upload
+        // (see showVolumes): a window chosen before the rebuild (or the last
+        // time this file was open), which takes precedence over the header's,
+        // and the frame a 4D file was last shown at.
         const kept = lastWindowByPath.get(path)
         if (kept) {
           base.cal_min = kept.min
           base.cal_max = kept.max
-          nv.updateGLVolume()
         }
+        if (info.frames > 1) base.frame4D = ((frameRef.current % info.frames) + info.frames) % info.frames
+        // Restore a persisted overlay so it survives the resize-rebuild remount
+        // (which rebuilds this view fresh — see the parent Viewer), in the same
+        // upload as the base. Read now, so one chosen during the download counts.
+        const want = overlayRef.current
+        let restored: OverlayVol | null = null
+        if (want.path) {
+          try {
+            restored = await prepareOverlay(want, base.frame4D ?? 0, {
+              signal,
+              owner: path,
+              onProgress: (p) => setProgress({ what: 'overlay', ...p }),
+            })
+          } catch (e) {
+            if (cancelled) return
+            reportOverlayFailure(want, e)
+          }
+          if (cancelled) return
+          setProgress(null)
+          // Superseded meanwhile: the chained applyOverlay shows the new one.
+          if (overlayRef.current.path !== want.path) restored = null
+        }
+        if (restored) setOverlayStyle(restored, overlayRef.current)
+        try {
+          showVolumes(nv, base, restored?.vol)
+        } catch (e) {
+          if (!restored) throw e
+          // Throws again when the base is what failed; otherwise the base
+          // stays on screen and the overlay is reported.
+          showVolumes(nv, base)
+          reportOverlayFailure(want, e)
+          restored = null
+        }
+        overlayVolRef.current = restored
+        setOverlayVol(restored)
+        applyViewerSettings(nv, settingsRef.current, restored?.info.kind === 'label')
+        setBaseInfo(info)
         setWin({ min: base.cal_min ?? gmin, max: base.cal_max ?? gmax })
         // Likewise the zoom and pan from before a rebuild, unless the file
         // has been rewritten since: they described the old image.
@@ -1187,19 +1719,17 @@ function VolumeView({
           lastViewByPath.delete(path)
         }
         nv.createOnLocationChange()
-        // Resume a 4D file on the frame it was last shown at.
+        // The frame went up with the base; this brings the controls to it.
         if (frameRef.current > 0) applyFrame(frameRef.current)
-        // Restore a persisted overlay so it survives the resize-rebuild remount
-        // (which rebuilds this view fresh — see the parent Viewer).
-        if (overlayRef.current.path && !cancelled) {
-          await applyOverlay()
-        }
       } catch (e) {
         if (!cancelled) {
           setLoadError(`Could not load ${path.split('/').pop() ?? path}: ${failureReason(e)}`)
         }
       } finally {
-        if (!cancelled) setLoading(false)
+        if (!cancelled) {
+          setLoading(false)
+          setProgress(null)
+        }
       }
     }
     // Seed the overlay-op chain with the base load (which now also restores a
@@ -1208,6 +1738,7 @@ function VolumeView({
     overlayOpRef.current = load()
     return () => {
       cancelled = true
+      abort.abort()
       // Remember the zoom, pan and crosshair for the remount a resize or a
       // reopen brings. Read before cleanup() below, while the scene is intact.
       if (nv.volumes.length > 0) {
@@ -1242,7 +1773,7 @@ function VolumeView({
         // best-effort teardown
       }
     }
-  }, [url, path, applyOverlay, applyFrame])
+  }, [url, path, applyFrame, reportOverlayFailure])
 
   // Apply live setting changes to the open volume. `antialias` and
   // `renderScale` are excluded here — both are creation-time, so changing them
@@ -1687,7 +2218,7 @@ function VolumeView({
       {loading && (
         <div className="volume-loading">
           <span className="volume-spinner" />
-          <span>Loading volume…</span>
+          <span>{loadingLabel(progress)}</span>
         </div>
       )}
     </div>

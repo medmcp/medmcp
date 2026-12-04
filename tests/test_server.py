@@ -9,6 +9,7 @@ exercisable without a live vibe-acp subprocess.
 from __future__ import annotations
 
 import asyncio
+import gzip
 import hashlib
 import importlib
 import io
@@ -173,6 +174,83 @@ class TestRawFiles:
     ) -> None:
         """HEAD on an absent file is a 404 like GET, not a 405 that reads as a server fault."""
         assert client.head("/api/raw/nope.nii.gz").status_code == 404
+
+    def test_raw_gzip_sends_an_uncompressed_volume_compressed(
+        self, workspace_root: Path, client: TestClient
+    ) -> None:
+        """``?gzip=1``: the file gzip-framed for the viewer to inflate, and its validators."""
+        # Noise then zeros, across several 1 MiB reads, so both kinds of block occur.
+        blob = os.urandom(1_500_000) + bytes(2_000_000)
+        (workspace_root / "scan.nii").write_bytes(blob)
+        plain = client.get("/api/raw/scan.nii")
+        got = client.get("/api/raw/scan.nii?gzip=1")
+        assert got.status_code == 200
+        assert gzip.decompress(got.content) == blob
+        assert len(got.content) < len(blob)
+        assert got.headers["content-type"] == "application/gzip"
+        assert got.headers["x-decoded-length"] == str(len(blob))
+        assert "content-encoding" not in got.headers
+        assert "content-length" not in got.headers
+        assert got.headers["etag"] == plain.headers["etag"]
+        assert got.headers["last-modified"] == plain.headers["last-modified"]
+        assert got.headers["cache-control"] == "no-cache"
+        assert got.headers["x-content-type-options"] == "nosniff"
+        assert "content-security-policy" not in got.headers
+
+    def test_raw_gzip_answers_a_revalidation_with_304(
+        self, workspace_root: Path, client: TestClient
+    ) -> None:
+        """A copy the viewer holds is revalidated as on the plain path, for GET and HEAD."""
+        (workspace_root / "scan.nii").write_bytes(b"v1" * 1000)
+        etag = client.get("/api/raw/scan.nii").headers["etag"]
+        for method in (client.get, client.head):
+            again = method("/api/raw/scan.nii?gzip=1", headers={"If-None-Match": etag})
+            assert again.status_code == 304
+            assert again.content == b""
+            assert again.headers["etag"] == etag
+
+    def test_raw_gzip_head_compresses_nothing(
+        self, workspace_root: Path, client: TestClient
+    ) -> None:
+        """HEAD gets the framed headers and no body."""
+        (workspace_root / "scan.nii").write_bytes(b"x" * 5000)
+        head = client.head("/api/raw/scan.nii?gzip=1")
+        assert head.status_code == 200
+        assert head.content == b""
+        assert head.headers["content-type"] == "application/gzip"
+        assert head.headers["x-decoded-length"] == "5000"
+
+    def test_raw_gzip_is_ignored_for_other_files(
+        self, workspace_root: Path, client: TestClient
+    ) -> None:
+        """A compressed volume, or a format that may be either, is sent as it is."""
+        for name in ("seg.nii.gz", "x.nrrd", "x.mgz"):
+            (workspace_root / name).write_bytes(b"stored bytes")
+            got = client.get(f"/api/raw/{name}?gzip=1")
+            assert got.status_code == 200
+            assert got.content == b"stored bytes"
+            assert got.headers["content-length"] == str(len(b"stored bytes"))
+            assert "x-decoded-length" not in got.headers
+
+    def test_raw_gzip_covers_every_uncompressed_suffix_and_edge(
+        self, workspace_root: Path, client: TestClient
+    ) -> None:
+        """Any letter case, an empty file, a Range; and the guards come first."""
+        for name in ("A.NII", "b.mgh", "c.Img", "d.v16"):
+            (workspace_root / name).write_bytes(b"\x00\x01" * 100)
+            got = client.get(f"/api/raw/{name}?gzip=1")
+            assert gzip.decompress(got.content) == b"\x00\x01" * 100, name
+        (workspace_root / "empty.nii").write_bytes(b"")
+        empty = client.get("/api/raw/empty.nii?gzip=1")
+        assert gzip.decompress(empty.content) == b""
+        assert empty.headers["x-decoded-length"] == "0"
+        ranged = client.get("/api/raw/A.NII?gzip=1", headers={"Range": "bytes=0-9"})
+        assert ranged.status_code == 200
+        assert gzip.decompress(ranged.content) == b"\x00\x01" * 100
+        assert client.get("/api/raw/nope.nii?gzip=1").status_code == 404
+        assert client.get("/api/raw/nope.nii?gzip=1&optional=1").status_code == 204
+        outside = client.get("/api/raw/%2e%2e/%2e%2e/etc/passwd.nii?gzip=1")
+        assert outside.status_code not in (200, 204)
 
 
 # ── _safe_path: the workspace traversal guard ────────────────────────────────

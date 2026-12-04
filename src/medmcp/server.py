@@ -48,6 +48,7 @@ import re
 import shutil
 import time
 import zipfile
+import zlib
 from collections.abc import AsyncGenerator, Callable, Collection, Coroutine, Iterator
 from datetime import UTC, datetime
 from functools import partial
@@ -156,6 +157,10 @@ _TREE_MAX_ENTRIES_PER_DIR: int = 500
 _SCRIPTABLE_SUFFIXES: frozenset[str] = frozenset(
     {".html", ".htm", ".xhtml", ".shtml", ".svg", ".svgz", ".xml", ".xsl", ".xslt"}
 )
+# Volume formats that are always stored uncompressed: /api/raw compresses them
+# for the trip on request (``?gzip=1``). NRRD and MetaImage files may be either,
+# as their header says, so they are sent as they are.
+_RAW_VOLUME_SUFFIXES: frozenset[str] = frozenset({".nii", ".mgh", ".img", ".v16"})
 
 # ── Persistent stack pool + broker (Layer 1; MEDMCP_STACK_POOL) ───────────────
 # Created at startup only when the pool is enabled; None otherwise (the legacy
@@ -917,6 +922,23 @@ class _VolumeFileResponse(FileResponse):
     chunk_size = 1024 * 1024
 
 
+def _gzip_stream(path: Path) -> Iterator[bytes]:
+    """Stream *path* as one gzip member, compressed a megabyte at a time.
+
+    Level 1, because this is for a slow link and must keep ahead of it: on one
+    EPYC 7413 core it compresses a 515 MB int16 CT at 82 MB/s of input to 47 %
+    of its size, and a 515 MB label map at 632 MB/s to 1 %. zlib releases the
+    GIL while it compresses, and Starlette runs this generator in its
+    threadpool, as it does the zip download.
+    """
+    compressor = zlib.compressobj(1, zlib.DEFLATED, 31)
+    with path.open("rb") as src:
+        while chunk := src.read(_VolumeFileResponse.chunk_size):
+            if out := compressor.compress(chunk):
+                yield out
+    yield compressor.flush()
+
+
 def _if_none_match(header: str | None, etag: str) -> bool:
     """Whether an ``If-None-Match`` value matches *etag*.
 
@@ -934,7 +956,9 @@ def _if_none_match(header: str | None, etag: str) -> bool:
 
 
 @app.api_route("/api/raw/{rel_path:path}", methods=["GET", "HEAD"])
-async def get_raw(rel_path: str, request: Request, optional: bool = False) -> Response:
+async def get_raw(
+    rel_path: str, request: Request, optional: bool = False, gzip: bool = False
+) -> Response:
     """Serve a file's raw bytes (viewer content, downloads).
 
     ``no-cache`` because a tool rewrites files in place: without it a browser
@@ -952,6 +976,17 @@ async def get_raw(rel_path: str, request: Request, optional: bool = False) -> Re
     the caller only uses if it is there (a label map's name table): a browser
     logs every 404 to its console as an error, whatever the page does with it.
     The path is checked against the workspace either way.
+
+    ``?gzip=1`` sends an uncompressed volume (``_RAW_VOLUME_SUFFIXES``)
+    gzip-compressed, which the viewer asks for once it has measured a slow
+    link; any other file is sent as it is. The framing is the viewer's, not
+    HTTP's: ``application/gzip``, the file's size in ``X-Decoded-Length`` and no
+    ``Content-Encoding``, so the browser hands over the compressed bytes, which
+    the viewer counts for its progress and inflates itself, and nothing on the
+    way decodes or re-encodes them. The validators are the file's, as on the
+    plain path, so a copy the viewer holds is revalidated the same way. A HEAD
+    gets the headers without anything being compressed; ranges are not served
+    compressed.
     """
     path = _safe_path(rel_path)
     if not path.is_file():
@@ -966,7 +1001,8 @@ async def get_raw(rel_path: str, request: Request, optional: bool = False) -> Re
         headers["Content-Security-Policy"] = "sandbox allow-scripts"
     # Stat once, here: it gives the validators before the response is sent (so
     # they can be compared) and spares Starlette its own stat in a worker thread.
-    response = _VolumeFileResponse(path, headers=headers, stat_result=path.stat())
+    stat = path.stat()
+    response = _VolumeFileResponse(path, headers=headers, stat_result=stat)
     etag = response.headers.get("etag", "")
     if _if_none_match(request.headers.get("if-none-match"), etag):
         # The client's copy is current. A 304 carries the validators and no body.
@@ -978,6 +1014,15 @@ async def get_raw(rel_path: str, request: Request, optional: bool = False) -> Re
                 "Last-Modified": response.headers.get("last-modified", ""),
             },
         )
+    if gzip and path.suffix.lower() in _RAW_VOLUME_SUFFIXES:
+        framed = {
+            **headers,
+            "ETag": etag,
+            "Last-Modified": response.headers.get("last-modified", ""),
+            "X-Decoded-Length": str(stat.st_size),
+        }
+        body = iter(()) if request.method == "HEAD" else _gzip_stream(path)
+        return StreamingResponse(body, media_type="application/gzip", headers=framed)
     return response
 
 

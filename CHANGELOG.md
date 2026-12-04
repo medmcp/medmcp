@@ -6,6 +6,13 @@ Notable, user-visible changes to MedMCP. Format follows
 
 ## Unreleased
 
+### Changed
+
+- Viewer: volumes open sooner over a slow connection (VPN, SSH tunnel). A `.nii.gz` is unpacked while it downloads rather than after, and an uncompressed volume (`.nii`, `.mgh`, `.img`) travels compressed once a download has shown the link to be slow.
+- Viewer: the loading cover counts the megabytes received.
+- Viewer: opening another file stops the download of the one left; resizing the panel during a download no longer starts it again.
+- Viewer: an image and its overlay go to the graphics card once when opened, not up to seven times.
+
 ## 0.9.3 — 2026-12-04
 
 ### Added

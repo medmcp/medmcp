@@ -75,6 +75,8 @@ class LocalModel:
     license: str
     # Not Apache-2.0: the operator accepts the terms before the download starts.
     license_ack: bool = False
+    # The licence's abbreviation, for the row; the consent dialog spells it out.
+    license_short: str | None = None
     # Ollama's output parser, for a tag that ships without one: the Mistral tags
     # fall back to the template parser, which drops a malformed tool call and
     # leaves an empty turn (12-14 % of the agent's requests, measured 2026-10-21).
@@ -114,6 +116,7 @@ CATALOG: tuple[LocalModel, ...] = (
         19.0,
         "Health AI Developer Foundations Terms of Use",
         license_ack=True,
+        license_short="HAI-DEF",
     ),
     LocalModel(
         "mistral-small3.2",
@@ -134,6 +137,7 @@ CATALOG: tuple[LocalModel, ...] = (
         25.4,
         "NVIDIA Open Model License",
         license_ack=True,
+        license_short="NVIDIA OML",
     ),
     LocalModel("qwen3.8", "Qwen 3.8", "Alibaba", "qwen3.8:27b", "27B", 17.7, "Apache 2.0"),
     # Twice the download of the others: it needs a card well above 24 GB.
@@ -240,6 +244,7 @@ async def list_models() -> JsonDict:
                 "params": model.params,
                 "size_gb": model.size_gb,
                 "license": model.license,
+                "license_short": model.license_short or model.license,
                 "license_ack": model.license_ack,
                 "default": default,
                 "active": active,

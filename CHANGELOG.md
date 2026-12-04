@@ -15,7 +15,7 @@ Notable, user-visible changes to MedMCP. Format follows
 ### Changed
 
 - Ollama 0.40.21 is the default model server (Qwen4 needs it).
-- Models window: each row shows the model's name alone, with publisher, parameter count, download size and licence on the line underneath.
+- Models window: each row shows the model's name alone, with publisher, parameter count, download size and the licence's abbreviation on the line underneath.
 - Models: every local model that can think runs at reasoning effort high, the default Muse Glimmer included (before: medium). A model selected before this release moves to high as well. Expect longer thinking before an answer; models without a thinking mode are unchanged.
 
 ## 0.9.2 — 2026-12-03

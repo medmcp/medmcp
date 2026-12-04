@@ -182,10 +182,12 @@ export function ModelsWindow({ open, onClose }: ModelsWindowProps) {
                         {m.label}
                         {m.active && <span className="market-state on models-state">In use</span>}
                       </div>
-                      <div className="settings-row-hint">
-                        {m.vendor} · {m.params} · {Math.round(m.size_gb)} GB ·{' '}
+                      <div className="settings-row-hint models-meta">
+                        <span>{m.vendor}</span>
+                        <span>{m.params}</span>
+                        <span>{Math.round(m.size_gb)} GB</span>
                         <span className={m.license_ack ? 'models-license-other' : undefined}>
-                          {m.license}
+                          {m.license_short}
                         </span>
                       </div>
                     </div>

@@ -523,6 +523,8 @@ export interface LocalModelRow {
   params: string
   size_gb: number
   license: string
+  /** The licence's abbreviation, shown in the row. */
+  license_short: string
   /** Not Apache-2.0: its terms are accepted before the download starts. */
   license_ack: boolean
   default: boolean

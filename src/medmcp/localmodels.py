@@ -64,15 +64,19 @@ class LocalModel:
     """A model the Models window offers."""
 
     id: str
+    # The model's name alone; its size goes in ``params``, shown underneath.
     label: str
     vendor: str
     # The tag in Ollama's library.
     tag: str
+    # Parameter count, with the active share for a mixture of experts.
     params: str
     size_gb: float
     license: str
     # Not Apache-2.0: the operator accepts the terms before the download starts.
     license_ack: bool = False
+    # The licence's abbreviation, for the row; the consent dialog spells it out.
+    license_short: str | None = None
     # Ollama's output parser, for a tag that ships without one: the Mistral tags
     # fall back to the template parser, which drops a malformed tool call and
     # leaves an empty turn (12-14 % of the agent's requests, measured 2026-10-21).
@@ -86,7 +90,7 @@ CATALOG: tuple[LocalModel, ...] = (
         "Muse Glimmer",
         "Meta",
         "muse-glimmer:30b",
-        "30B, dense",
+        "30B",
         18.2,
         "Apache 2.0",
     ),
@@ -95,32 +99,31 @@ CATALOG: tuple[LocalModel, ...] = (
         "Devstral Small 2",
         "Mistral",
         "devstral-small-2:24b",
-        "24B, dense",
+        "24B",
         15.2,
         "Apache 2.0",
         parser="ministral",
     ),
-    LocalModel("gemma4", "Gemma 4 31B", "Google", "gemma4:31b", "31B, dense", 20.4, "Apache 2.0"),
-    LocalModel(
-        "granite4.2", "Granite 4.2 30B", "IBM", "granite4.2:30b", "30B, dense", 17.7, "Apache 2.0"
-    ),
+    LocalModel("gemma4", "Gemma 4", "Google", "gemma4:31b", "31B", 20.4, "Apache 2.0"),
+    LocalModel("granite4.2", "Granite 4.2", "IBM", "granite4.2:30b", "30B", 17.7, "Apache 2.0"),
     # The 26B tag, not the library's default (``latest`` is the 4B edge model).
     LocalModel(
         "medgemma2",
-        "MedGemma 2 26B",
+        "MedGemma 2",
         "Google",
         "medgemma2:26b",
-        "26B, MoE (4B active)",
+        "26B (4B active)",
         19.0,
         "Health AI Developer Foundations Terms of Use",
         license_ack=True,
+        license_short="HAI-DEF",
     ),
     LocalModel(
         "mistral-small3.2",
         "Mistral Small 3.2",
         "Mistral",
         "mistral-small3.2:24b",
-        "24B, dense",
+        "24B",
         15.2,
         "Apache 2.0",
         parser="ministral",
@@ -130,13 +133,22 @@ CATALOG: tuple[LocalModel, ...] = (
         "Nemotron 3.5 Lightning",
         "NVIDIA",
         "nemotron-3.5-lightning:30b",
-        "30B, MoE (3B active)",
+        "30B (3B active)",
         25.4,
         "NVIDIA Open Model License",
         license_ack=True,
+        license_short="NVIDIA OML",
     ),
+    LocalModel("qwen3.8", "Qwen 3.8", "Alibaba", "qwen3.8:27b", "27B", 17.7, "Apache 2.0"),
+    # Twice the download of the others: it needs a card well above 24 GB.
     LocalModel(
-        "qwen3.8", "Qwen3.8-27B", "Alibaba", "qwen3.8:27b", "27B, dense", 17.7, "Apache 2.0"
+        "qwen4",
+        "Qwen 4",
+        "Alibaba",
+        "qwen4:35b-a3b",
+        "35B (3B active)",
+        37.0,
+        "Apache 2.0",
     ),
 )
 
@@ -232,6 +244,7 @@ async def list_models() -> JsonDict:
                 "params": model.params,
                 "size_gb": model.size_gb,
                 "license": model.license,
+                "license_short": model.license_short or model.license,
                 "license_ack": model.license_ack,
                 "default": default,
                 "active": active,
@@ -432,7 +445,7 @@ async def _select_locked(
         "temperature": DEFAULT_TEMPERATURE if vendor_temperature is None else vendor_temperature,
         # vibe sends a reasoning effort unless this is "off", and Ollama rejects
         # one for a model that cannot think.
-        "thinking": "medium" if thinks else "off",
+        "thinking": settings.LOCAL_THINKING_LEVEL if thinks else "off",
         "num_ctx": num_ctx,
         "compact_threshold": int(num_ctx * COMPACT_FRACTION),
     }

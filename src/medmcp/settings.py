@@ -1544,6 +1544,11 @@ LOCAL_MODEL_PATH: Path = VIBE_STATE_DIR / "local_model.json"
 # The `[[models]]` alias this module owns for a non-default choice. The shipped
 # `local` entry is never edited, so returning to the default restores it exactly.
 LOCAL_SELECTED_ALIAS: str = "local-selected"
+# The reasoning effort every local model that can think is run at, the default
+# model included (the ``thinking`` of its entry in the shipped config). One level
+# for all, so a switch of model is not also a switch of how hard it thinks; what
+# a level does is the model's own business (some grade it, some only switch on).
+LOCAL_THINKING_LEVEL: str = "high"
 _THINKING_LEVELS: tuple[str, ...] = ("off", "low", "medium", "high", "max")
 
 
@@ -1654,7 +1659,9 @@ def _apply_model_selection_to_config(cfg: dict[str, Any]) -> bool:
                 "temperature": float(selected["temperature"]),
                 "input_price": 0.0,
                 "output_price": 0.0,
-                "thinking": selected["thinking"],
+                # Not the recorded level: a selection made before 0.9.3 recorded
+                # "medium", and every thinking model runs at one level.
+                "thinking": "off" if selected["thinking"] == "off" else LOCAL_THINKING_LEVEL,
                 "auto_compact_threshold": selected["compact_threshold"],
             }
         )

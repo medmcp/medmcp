@@ -6,6 +6,18 @@ Notable, user-visible changes to MedMCP. Format follows
 
 ## Unreleased
 
+## 0.9.3 — 2026-12-04
+
+### Added
+
+- Models: Qwen 4 (35B, Alibaba, Apache 2.0) can be chosen in the Models window, alongside Qwen 3.8. Its download is about 37 GB, twice that of the other models.
+
+### Changed
+
+- Ollama 0.40.21 is the default model server (Qwen4 needs it).
+- Models window: each row shows the model's name alone, with publisher, parameter count, download size and the licence's abbreviation on the line underneath.
+- Models: every local model that can think runs at reasoning effort high, the default Muse Glimmer included (before: medium). A model selected before this release moves to high as well. Expect longer thinking before an answer; models without a thinking mode are unchanged.
+
 ## 0.9.2 — 2026-12-03
 
 ### Added

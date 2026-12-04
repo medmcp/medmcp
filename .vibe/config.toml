@@ -72,7 +72,7 @@ alias = "local"
 temperature = 0.3
 input_price = 0.0
 output_price = 0.0
-thinking = "medium"
+thinking = "high"
 
 [project_context]
 max_chars = 40000

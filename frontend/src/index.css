@@ -3873,6 +3873,13 @@ textarea.wf-input {
   font-weight: 500;
 }
 
+/* The facts under a model's name, set apart by a quiet bar. */
+.models-meta > span + span::before {
+  content: '|';
+  margin: 0 6px;
+  opacity: 0.4;
+}
+
 /* A licence that is not the one every other row carries. */
 .models-license-other {
   color: var(--red-tint);

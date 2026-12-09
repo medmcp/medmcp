@@ -33,9 +33,9 @@ from typing import Any, cast
 
 import mcp.types as mcp_types
 from mcp import ClientSession, StdioServerParameters
-from mcp.client.stdio import stdio_client
 
 from medmcp import pathcheck, workflow
+from medmcp.mcptransport import stdio_client
 from medmcp.toolresult import looks_failed, parse_structured_blob
 from medmcp.workflow import Recipe
 

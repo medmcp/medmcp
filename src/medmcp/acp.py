@@ -109,7 +109,10 @@ async def _read_line(stdout: asyncio.StreamReader) -> JsonDict | None:
 
     Returns ``None`` on EOF. Otherwise returns the parsed object as a dict.
     Lines that don't parse as JSON are silently dropped — vibe-acp occasionally
-    emits log lines on its own stdout that we just want to ignore.
+    emits log lines on its own stdout that we just want to ignore. That includes
+    a line Python refuses to read (a ``ValueError`` that is not a
+    ``JSONDecodeError``, e.g. an integer of more than 4300 digits): it must never
+    end the reader, which serves every chat.
     """
     while True:
         line = await stdout.readline()
@@ -117,7 +120,7 @@ async def _read_line(stdout: asyncio.StreamReader) -> JsonDict | None:
             return None
         try:
             parsed = json.loads(line)
-        except json.JSONDecodeError:
+        except ValueError:  # not JSON, or a number Python will not read (over 4300 digits)
             continue
         if isinstance(parsed, dict):
             return cast("JsonDict", parsed)

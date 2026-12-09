@@ -600,7 +600,7 @@ class JobManager:
 def _json_object(text: str) -> JsonDict | None:
     try:
         parsed: object = json.loads(text)
-    except json.JSONDecodeError:
+    except ValueError:  # not JSON, or a number Python will not read (over 4300 digits)
         return None
     return cast("JsonDict", parsed) if isinstance(parsed, dict) else None
 

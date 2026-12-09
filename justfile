@@ -243,3 +243,8 @@ e2e-isolation IMAGE="medmcp-core:dev":
 # FIXED or BROKEN for the given core image). Needs docker.
 e2e-denial-reason IMAGE="medmcp-core:dev":
     uv run python tests/e2e/denial_reason.py --image {{IMAGE}}
+
+# A stack result holding Infinity, NaN or an integer of 5000 digits neither hangs
+# the call nor breaks a frame (prints FIXED or BROKEN for the given core image).
+e2e-large-numbers IMAGE="medmcp-core:dev":
+    uv run python tests/e2e/large_numbers.py --image {{IMAGE}}

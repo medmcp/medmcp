@@ -13,6 +13,10 @@ Notable, user-visible changes to MedMCP. Format follows
 - Batch runs of a workflow write to `results/medmcp/workflows/<workflow>/<subject>/` when no folder is chosen (before: `results/<workflow>/<subject>/`).
 - Viewer: a label map's names are read from `<name>.tsv` beside it (`X_dseg.tsv`, BIDS's `index`/`name` table), as the stacks now write them; the `_labels.csv` tables of older stacks are still read.
 
+### Fixed
+
+- A stack result holding an integer of more than 4300 digits no longer hangs the call. The MCP client could not read such an answer and dropped it, so the call stayed "working" as a background task for good. The core now reads the number as a string (its digits kept); an answer that still cannot be read fails its call with a reason instead of hanging. One unreadable line from the assistant also no longer stops the chats.
+
 ## 0.9.3 — 2026-12-04
 
 ### Added

@@ -42,9 +42,9 @@ from typing import Any, cast
 
 import mcp.types as mcp_types
 from mcp import ClientSession, StdioServerParameters
-from mcp.client.stdio import stdio_client
 
 from medmcp import tooleffect
+from medmcp.mcptransport import stdio_client
 from medmcp.statefile import atomic_write_json, read_json
 
 log: logging.Logger = logging.getLogger(__name__)

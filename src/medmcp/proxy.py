@@ -28,13 +28,13 @@ from typing import Any, cast
 
 import mcp.types as mcp_types
 from mcp import ClientSession, StdioServerParameters
-from mcp.client.stdio import stdio_client
 from mcp.server.lowlevel import Server
 from mcp.server.stdio import stdio_server
 
 from medmcp import tasks, tooleffect
 from medmcp.acp import VIBE_HOME
 from medmcp.backend_broker import STREAM_LIMIT
+from medmcp.mcptransport import stdio_client
 
 log: logging.Logger = logging.getLogger(__name__)
 

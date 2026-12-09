@@ -40,3 +40,7 @@ jobs:
         env:
           XDG_RUNTIME_DIR: /var/run
         run: uv run python tests/e2e/denial_reason.py --image medmcp-core:dev
+      - name: Huge and non-finite numbers in a result
+        env:
+          XDG_RUNTIME_DIR: /var/run
+        run: uv run python tests/e2e/large_numbers.py --image medmcp-core:dev

@@ -27,7 +27,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import websockets
@@ -129,7 +129,7 @@ def _strict(raw: str | bytes) -> JsonDict | None:
         frame: object = json.loads(raw, parse_constant=reject)
     except ValueError:
         return None
-    return frame if isinstance(frame, dict) else None
+    return cast("JsonDict", frame) if isinstance(frame, dict) else None
 
 
 async def _chat(prompt: str) -> JsonDict:

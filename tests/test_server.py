@@ -1756,9 +1756,10 @@ class TestReplayRuns:
         assert body["ok"] is True
         assert body["column_map"] == {"in_1": "consensus_gt"}
         assert body["labels"] == ["1", "2"]
-        assert body["output_root"] == str(env / "results" / "reorient")
+        root = env / "results" / "medmcp" / "workflows" / "reorient"
+        assert body["output_root"] == str(root)
         assert [r["in_2"] for r in body["runs"]] == [
-            str(env / "results" / "reorient" / s / "consensus_gt_RAS.nii.gz") for s in ("1", "2")
+            str(root / s / "consensus_gt_RAS.nii.gz") for s in ("1", "2")
         ]
         chosen = client.post(
             "/api/workflows/reorient/batch-from-plan",
@@ -2105,9 +2106,8 @@ class TestReplayRuns:
         ).json()
         assert bound["ok"] is True and bound["labels"] == ["P01/ses-01", "P02/ses-01"]
         assert bound["runs"][1]["in_1"] == str(env / "study" / "P02" / "ses-01" / "s06.nii.gz")
-        assert bound["runs"][1]["in_4"] == str(
-            env / "results" / "lesions" / "P02" / "ses-01" / "lesions.nii.gz"
-        )
+        lesions_root = env / "results" / "medmcp" / "workflows" / "lesions"
+        assert bound["runs"][1]["in_4"] == str(lesions_root / "P02" / "ses-01" / "lesions.nii.gz")
         info = bound["confirmation"]
         assert info["rule_version"] == "2" and info["overrides"] == 1 and info["excluded"] == 1
         assert info["confirmed_at"] and info["path"] == str(folder / "lesions_confirmed.json")

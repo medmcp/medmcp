@@ -6,6 +6,13 @@ Notable, user-visible changes to MedMCP. Format follows
 
 ## Unreleased
 
+### Changed
+
+- MedMCP's file convention: the assistant leaves output folders and file names to the tools unless you name one, and the stacks put masks, label maps, registered images and transforms beside the image they come from (`FLAIR_label-lesion_desc-lstai_mask.nii.gz` beside `FLAIR.nii.gz`), tables, plots and reports in `results/medmcp/<stack>/`, and a `.json` beside every output that records what made it. Described in the system prompt; the stacks follow it from their next releases.
+- Workspace state moves from `.medmcp/` to `.medmcp-workspace/` (licences, weights, job records); the stacks move existing folders on first use. A data folder's own `.medmcp/` (its index and selections) stays where it is.
+- Batch runs of a workflow write to `results/medmcp/workflows/<workflow>/<subject>/` when no folder is chosen (before: `results/<workflow>/<subject>/`).
+- Viewer: a label map's names are read from `<name>.tsv` beside it (`X_dseg.tsv`, BIDS's `index`/`name` table), as the stacks now write them; the `_labels.csv` tables of older stacks are still read.
+
 ## 0.9.3 — 2026-12-04
 
 ### Added

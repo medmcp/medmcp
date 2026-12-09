@@ -2604,7 +2604,7 @@ class BatchFromPlanPayload(BaseModel):
     ``column_map`` names the manifest column for a recipe input the automatic
     matching could not place; ``output_root`` is the folder results go under
     (one sub-folder per subject). Left empty, the manifest's own ``output_dir``
-    column decides, and failing that ``results/<workflow>`` in the workspace.
+    column decides, and failing that ``results/medmcp/workflows/<workflow>``.
     """
 
     plan_csv: str
@@ -2616,8 +2616,13 @@ class BatchFromPlanPayload(BaseModel):
 
 
 def _default_output_root(recipe: workflow.Recipe) -> Path:
-    """Where a roll-out writes when nobody said: ``results/<workflow>`` in the workspace."""
-    return WORKSPACE_ROOT / "results" / recipe.name
+    """Where a roll-out writes when nobody said: ``results/medmcp/workflows/<workflow>``.
+
+    Under ``results/medmcp/`` with everything else MedMCP writes that is not beside
+    its source (MedMCP's file convention); ``workflows/`` keeps a workflow's name
+    from meeting a stack's folder there.
+    """
+    return WORKSPACE_ROOT / "results" / "medmcp" / "workflows" / recipe.name
 
 
 def _confined_output_root(value: str) -> Path:

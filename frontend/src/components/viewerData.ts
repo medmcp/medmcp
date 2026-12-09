@@ -218,15 +218,18 @@ export function labelStats(
 /** Sidecar files that may name the labels of a segmentation, best first.
  *
  *  The viewer knows nothing about which tool made a label map and ships no
- *  colour table; names come only from a file beside the volume. The stacks'
- *  convention: `<stem>_dseg.nii.gz` is accompanied by `<stem>_labels.csv` with
- *  a `label,structure` header (what the TotalSegmentator stack writes). A
- *  volume not named `_dseg` is paired with `<name>_labels.csv`. Without the
- *  file the legend shows ids only. */
+ *  colour table; names come only from a file beside the volume. MedMCP's file
+ *  convention (BIDS's): `X_dseg.nii.gz` is accompanied by `X_dseg.tsv` with an
+ *  `index`/`name` header, and any volume `X` by `X.tsv`. Stacks from before
+ *  the convention wrote `<stem>_labels.csv` (`label,structure`) for
+ *  `<stem>_dseg.nii.gz`, and `<name>_labels.csv` for another name; both are
+ *  still read. Without a file the legend shows ids only. */
 export function labelFileCandidates(volumePath: string): string[] {
   const base = volumePath.replace(VOLUME_EXT_I, '')
   const stem = base.replace(/_dseg$/i, '')
-  return stem === base ? [`${base}_labels.csv`] : [`${stem}_labels.csv`, `${base}_labels.csv`]
+  const legacy =
+    stem === base ? [`${base}_labels.csv`] : [`${stem}_labels.csv`, `${base}_labels.csv`]
+  return [`${base}.tsv`, ...legacy]
 }
 
 /** Parse a label-name table. Expects the stacks' `label,structure` header but

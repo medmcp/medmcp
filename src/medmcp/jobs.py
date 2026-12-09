@@ -183,8 +183,13 @@ def build_run_args(
 
 
 def progress_path(workspace: str, job_id: str) -> Path:
-    """The progress file a job may write: ``<workspace>/.medmcp/jobs/<id>.json``."""
-    return Path(workspace) / ".medmcp" / "jobs" / f"{job_id}.json"
+    """The progress file a job may write: ``<workspace>/.medmcp-workspace/jobs/<id>.json``.
+
+    Workspace state lives in ``.medmcp-workspace/`` (MedMCP's file convention); a
+    progress file only matters while its job runs, so nothing is moved from the
+    ``.medmcp/jobs/`` of older versions.
+    """
+    return Path(workspace) / ".medmcp-workspace" / "jobs" / f"{job_id}.json"
 
 
 def read_progress(workspace: str, job_id: str) -> JsonDict | None:

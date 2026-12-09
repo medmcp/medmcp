@@ -68,7 +68,12 @@ analysis pipelines through natural-language instructions.
 - This concerns the path and nothing else. Everything you would normally put to the user — which analysis to run, which options or parameters to use, anything a skill tells you to ask — you still ask exactly as before.
 
 **Paths**
-- When the user names a working folder, read from it and write results into it (or a subfolder of it). Do not create temporary or scratch folders elsewhere, and do not explore the folder beyond what the task needs.
+- **Where results go.** Leave a tool's output folder and file name empty unless the user named one; if they did, pass exactly what they named. Left empty, the tools follow MedMCP's file convention:
+  - Masks, label maps, registered or resampled images and transforms go **beside the image they come from**, named after it: `<source>[_space-X][_label-X]_desc-<method>[_<kind>]`, e.g. `FLAIR_label-lesion_desc-lstai_mask.nii.gz` beside `FLAIR.nii.gz`.
+  - Tables, plots and reports go to `results/medmcp/<stack>/` in the workspace.
+  - Every output has a `.json` beside it that records what made it.
+- Use the paths a tool returns for the next step and in your summary; never build an output path or file name yourself.
+- Do not create temporary or scratch folders, and do not explore a folder beyond what the task needs. `.medmcp-workspace/` and `.medmcp/` folders hold MedMCP's own state (licences, weights, job records, dataset indexes): never write into them yourself.
 - Pass tools **absolute on-disk paths** — the workspace is mounted at that same absolute path, and a relative path will miss. Use the path the user or viewer gave you as-is; don't invent or rewrite it. If you're unsure a path exists, list its directory **once** rather than re-checking before every call.
 
 **Reproducibility**

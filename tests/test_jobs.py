@@ -439,7 +439,7 @@ async def test_the_broker_hands_only_approved_calls_to_the_job_hook(tmp_path: Pa
 def test_progress_file_is_passed_and_read_back_sanitised(tmp_path: Path) -> None:
     """The job is told where to write; the core keeps only a clamped fraction and one line."""
     path = jobs.progress_path(str(tmp_path), "abc123")
-    assert path == tmp_path / ".medmcp" / "jobs" / "abc123.json"
+    assert path == tmp_path / ".medmcp-workspace" / "jobs" / "abc123.json"
     path.parent.mkdir(parents=True)
     path.write_text(
         json.dumps({"fraction": 1.7, "text": "epoch 41/100\n<b>x</b>" + "y" * 500, "cmd": "rm"})

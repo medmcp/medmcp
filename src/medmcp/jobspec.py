@@ -40,7 +40,7 @@ The contract, for a stack author:
    stdin, nobody reading its stdout but ``docker logs``. Keep status and stop in
    files in the workspace so the stack's ordinary tools can follow and stop the
    job from any pooled container. Handle SIGTERM: that is what Stop sends.
-   ``MEDMCP_JOB_PROGRESS`` names a file (``<workspace>/.medmcp/jobs/<id>.json``)
+   ``MEDMCP_JOB_PROGRESS`` names a file (``<workspace>/.medmcp-workspace/jobs/<id>.json``)
    where the job may write ``{"fraction": 0.41, "text": "epoch 41/100"}`` now
    and then, atomically (temporary file, then rename); the core keeps the
    fraction clamped to 0..1 and one line of at most 120 characters.

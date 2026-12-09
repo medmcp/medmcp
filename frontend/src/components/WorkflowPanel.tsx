@@ -1710,7 +1710,7 @@ export const WorkflowPanel = memo(function WorkflowPanel({
             placeholder={
               m.source === 'files'
                 ? 'the folder of each input file'
-                : `${m.outputRoot ? display(m.outputRoot, root) : `results/${d.name}`}/<subject>`
+                : `${m.outputRoot ? display(m.outputRoot, root) : `results/medmcp/workflows/${d.name}`}/<subject>`
             }
             onChange={(v) =>
               m.source === 'files' ? setMode({ ...m, resultsDir: v }) : setOutputRoot(v)

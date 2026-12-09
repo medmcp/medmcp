@@ -433,9 +433,14 @@ class TestBrokerPath:
     async def test_a_short_call_is_answered_exactly_as_without_tasks(
         self, stack: _Stack, tmp_path: Path
     ) -> None:
-        """Below the threshold the broker's answer is byte for byte the old one."""
-        with_tasks = await stack.call("echo", {"text": "hi"})
+        """Below the threshold the broker's answer is byte for byte the old one.
+
+        The call without tasks goes first: it starts the fake stack (both brokers
+        share the pool), so the timed call is short however slow the machine is
+        to spawn a process.
+        """
         without = await stack.call("echo", {"text": "hi"}, tmp_path / "p.sock")
+        with_tasks = await stack.call("echo", {"text": "hi"})
         assert with_tasks == without
         assert stack.manager.list() == []
 

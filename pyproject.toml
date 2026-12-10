@@ -62,7 +62,7 @@ medmcp-update = "medmcp.updater:main"
 test = [
     # Provides the `httpx` module the TestClient tests type-check against
     # (httpx 2.x, published under this name); not imported by that name anywhere.
-    "httpx2>=2.15.1",
+    "httpx2>=2.18.0",
     "pytest>=9.1.1",
     "pytest-asyncio>=1.4.0",
 ]

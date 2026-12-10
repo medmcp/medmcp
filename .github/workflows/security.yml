@@ -17,7 +17,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: Python (pip-audit)
         run: |
           uv export --no-dev --no-emit-project --format requirements-txt > requirements.txt
@@ -31,7 +31,7 @@ jobs:
           # inbound trace context.
           uvx pip-audit==2.10.1 --strict --require-hashes --disable-pip \
             --ignore-vuln CVE-2026-114603 --ignore-vuln CVE-2026-126360 -r requirements.txt
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "24"
       - name: Frontend (npm audit)

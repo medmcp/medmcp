@@ -867,13 +867,17 @@ function VolumeView({
     if (!mm) return
     // Each volume read at its own voxel (RAS order), as Niivue's readout does.
     const voxOf = (i: number) => nv.mm2vox(mm, i)?.map(Math.round) as [number, number, number] | undefined
+    // canvasToMM also answers off the image (anywhere in the tile); keep the
+    // last readout there, as 0.69's canvasPos2frac (-1 outside) did.
+    const vox0 = voxOf(0)
+    const dims0 = (nv.volumes[0].dimsRAS ?? nv.volumes[0].dims).slice(1, 4) // [ndim, x, y, z]
+    if (!vox0 || vox0.some((c, a) => !(c >= 0 && c < dims0[a]))) return
     const values = nv.volumes.map((v, i) => {
       const vx = voxOf(i)
       return vx ? getVoxelValue(v, vx[0], vx[1], vx[2], v.frame4D ?? 0) : NaN
     })
-    const vox = voxOf(0) ?? [NaN, NaN, NaN]
     hoverNext.current = {
-      vox,
+      vox: vox0,
       mm: [mm[0], mm[1], mm[2]],
       baseValue: values[0] ?? NaN,
       overlayValue: values.length > 1 ? values[1] : null,

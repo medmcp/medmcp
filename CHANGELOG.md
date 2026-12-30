@@ -6,6 +6,13 @@ Notable, user-visible changes to MedMCP. Format follows
 
 ## Unreleased
 
+### Changed
+
+- Viewer: runs on NiiVue 1.0 (`@niivue/niivue` 1.0.0-rc.374, its WebGL2 build) instead of 0.69. Volumes are parsed in a background worker, so a large file blocks the page for less time.
+- Viewer: every label map is drawn with exact colours, whatever its data type; the "Colours are approximate for this file type" note is gone. Showing only some labels hides the others in the colour lookup instead of rewriting the voxels.
+- Viewer: with linear sampling chosen, the base image stays linear when a label map is overlaid; only the label map is sampled nearest (before, a label overlay switched the base image to nearest as well).
+- Viewer: the crosshair is also drawn in the 3D render. A strongly oblique scan (one tilted by tens of degrees, as some thick-slice clinical series are) shows its coronal and sagittal slices along the world axes, so their slices look tilted. The default intensity window of an image can differ slightly from before.
+
 ## 0.9.4 — 2026-12-09
 
 ### Changed

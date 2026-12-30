@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useRef, useState, useMemo } from 'react'
-import { DRAG_MODE, Niivue, SHOW_RENDER, SLICE_TYPE } from '@niivue/niivue'
-import type { NVImage, NiiVueLocation } from '@niivue/niivue'
+// The WebGL2-only build: the renderer 0.69 used, without the WebGPU backend's code.
+import Niivue, { COLORMAP_TYPE, DRAG_MODE, SHOW_RENDER, SLICE_TYPE, getVoxelValue } from '@niivue/niivue/webgl2'
+import type { ImageFromUrlOptions, NVImage, NiiVueLocation } from '@niivue/niivue/webgl2'
 import { rawUrl } from '../api'
 import { getDraggedFilePath } from '../dragState'
 import { classify, isVolumePath } from '../fileKinds'
@@ -29,7 +30,6 @@ import {
   formatMm,
   labelColor,
   labelFileCandidates,
-  NII_INTENT_LABEL,
   labelStats,
   looksLikeCT,
   parseLabelNames,
@@ -44,63 +44,23 @@ import { DataFileView } from './DataFileView'
 import { ViewerSettingsPanel } from './ViewerSettings'
 
 
-// Niivue COLORMAP_TYPE.ZERO_TO_MAX_TRANSPARENT_BELOW_MIN — voxels below cal_min
-// are fully transparent. The enum isn't exported, so we use its numeric value.
-const COLORMAP_TYPE_TRANSPARENT_BELOW_MIN = 1
-
-// NIfTI intent code for label images. Niivue draws a volume carrying it with
-// its atlas shader: an exact per-id lookup into the label colour table whose
-// alpha it honours. Its generic shader instead samples the table as a
-// linearly filtered gradient and clamps small ids to one texel — measured on a
-// FreeSurfer map, ids 2–13 all came out the same colour and a hidden id showed
-// whenever its neighbour was visible.
-const DT_UINT8 = 2
-const DT_INT16 = 4
 const DT_RGB24 = 128
-const DT_UINT16 = 512
 const DT_RGBA32 = 2304
-
-/** Mark *vol* as a label image so Niivue's atlas shader draws it. That shader
- *  reads integer textures only, so the voxels are converted to the narrowest
- *  integer type that holds the ids (as Niivue itself does for FreeSurfer
- *  files it recognises by name). Returns false — leaving the generic shader in
- *  charge — when the data cannot be expressed that way. */
-function routeThroughAtlasShader(vol: NVImage, maxId: number): boolean {
-  const hdr = vol.hdr
-  const img = vol.img
-  if (!hdr || !img) return false
-  const dt = hdr.datatypeCode
-  // Colour volumes interleave channels; their bytes are not ids.
-  if (dt === DT_RGB24 || dt === DT_RGBA32) return false
-  // The atlas shader reads raw voxel values; a scaled file would mislabel.
-  if ((hdr.scl_slope !== 0 && hdr.scl_slope !== 1) || hdr.scl_inter !== 0) return false
-  if (maxId > 65535) return false
-  const target = maxId <= 255 ? DT_UINT8 : DT_UINT16
-  const alreadyFits = dt === target || dt === DT_UINT16 || (dt === DT_INT16 && maxId <= 32767)
-  if (!alreadyFits) {
-    const out = target === DT_UINT8 ? new Uint8Array(img.length) : new Uint16Array(img.length)
-    // Negative values (a sign-flipped background) read as id 0.
-    for (let i = 0; i < img.length; i++) out[i] = Math.max(0, Math.round(img[i]))
-    vol.img = out
-    hdr.datatypeCode = target
-    hdr.numBitsPerVoxel = target === DT_UINT8 ? 8 : 16
-  }
-  hdr.intent_code = NII_INTENT_LABEL
-  return true
-}
 
 // ── Volume cache ─────────────────────────────────────────────────
 //
 // Every file open, panel resize and overlay restore remounts the Niivue view,
 // which would re-download and re-inflate the volume each time. What is kept per
 // URL is therefore the volume as Niivue will read it — inflated, for a `.nii.gz`
-// — so a remount is a buffer handoff rather than a quarter of a gigabyte of
-// gzip. Each entry is revalidated against the server, so a file the agent
+// — so a remount is a Blob handoff rather than a quarter of a gigabyte of
+// gzip. A Blob rather than an ArrayBuffer, because Niivue 1.0 takes bytes as a
+// `File`: one made from a Blob shares its data, one made from a buffer copies
+// it. Each entry is revalidated against the server, so a file the agent
 // rewrote in place is fetched again rather than shown stale.
 
 interface CachedVolume {
   /** The bytes to hand Niivue, inflated when `inflated` says so. */
-  buffer: ArrayBuffer
+  blob: Blob
   /** The server's ETag for the file these bytes came from. */
   etag: string
   /** True once the gzip stream has been inflated, which also means Niivue must
@@ -116,7 +76,7 @@ const VOLUME_CACHE_BYTES = 1024 * 1024 * 1024
 
 function cachedBytes(): number {
   let n = 0
-  for (const v of volumeCache.values()) n += v.buffer.byteLength
+  for (const v of volumeCache.values()) n += v.blob.size
   return n
 }
 
@@ -197,20 +157,22 @@ async function fetchVolume(url: string, gzipped: boolean): Promise<CachedVolume>
     if (r.status === 404) throw new MissingFileError('the file no longer exists')
     throw new Error(`the server answered HTTP ${r.status}`)
   }
-  const raw = await r.arrayBuffer()
-  // Niivue reads the bytes from the buffer only while it has some; an empty one
-  // would send it back to the network for a name that is not a URL.
-  if (raw.byteLength === 0) throw new Error('the file is empty')
-  const plain = gzipped ? await inflateGzip(raw) : null
-  const entry: CachedVolume = {
-    buffer: plain ?? raw,
-    etag: r.headers.get('etag') ?? '',
-    inflated: plain !== null,
+  const etag = r.headers.get('etag') ?? ''
+  let entry: CachedVolume
+  if (gzipped) {
+    const raw = await r.arrayBuffer()
+    if (raw.byteLength === 0) throw new Error('the file is empty')
+    const plain = await inflateGzip(raw)
+    entry = { blob: new Blob([plain ?? raw]), etag, inflated: plain !== null }
+  } else {
+    const blob = await r.blob()
+    if (blob.size === 0) throw new Error('the file is empty')
+    entry = { blob, etag, inflated: false }
   }
   // A stale entry for this URL goes either way; the new one is kept only if it
   // fits the budget on its own, evicting least recently used to make room.
   volumeCache.delete(url)
-  if (entry.buffer.byteLength > VOLUME_CACHE_BYTES) return entry
+  if (entry.blob.size > VOLUME_CACHE_BYTES) return entry
   volumeCache.set(url, entry)
   while (volumeCache.size > 1 && cachedBytes() > VOLUME_CACHE_BYTES) {
     const oldest = volumeCache.keys().next().value
@@ -238,13 +200,13 @@ function pairSiblingNames(name: string): string[] {
 
 /** Both halves of the header/image pair that *path* is one half of.
  *
- *  Niivue would look for the image itself, by replacing a literal upper-case
- *  `HDR` in the URL with `IMG` — so only an upper-case pair ever loaded, and
- *  only when opened by its header. Both files are fetched here instead, through
- *  the volume cache, and the sibling is looked for under each case it may have. */
+ *  Niivue looks for the image itself, beside the header's URL — which here is
+ *  a `File`, with nothing beside it — and only when opened by its header. Both
+ *  files are fetched here instead, through the volume cache, and the sibling is
+ *  looked for under each case it may have. */
 async function fetchPair(
   path: string,
-): Promise<{ hdrName: string; hdr: CachedVolume; img: CachedVolume }> {
+): Promise<{ hdrName: string; imgName: string; hdr: CachedVolume; img: CachedVolume }> {
   const name = path.split('/').pop() ?? path
   const dir = path.slice(0, path.length - name.length)
   const own = await fetchVolume(rawUrl(path), false)
@@ -253,8 +215,8 @@ async function fetchPair(
     try {
       const sibling = await fetchVolume(rawUrl(dir + candidate), false)
       return /\.hdr$/i.test(name)
-        ? { hdrName: name, hdr: own, img: sibling }
-        : { hdrName: candidate, hdr: sibling, img: own }
+        ? { hdrName: name, imgName: candidate, hdr: own, img: sibling }
+        : { hdrName: candidate, imgName: name, hdr: sibling, img: own }
     } catch (e) {
       if (!(e instanceof MissingFileError)) throw e
     }
@@ -280,14 +242,13 @@ async function loadVolume(
   return etag
 }
 
-/** `addVolumeFromUrl`, with Niivue's parser errors (a trace of its own
- *  internals, for a truncated or mislabelled file) replaced by one reason. */
-async function addParsedVolume(
-  nv: Niivue,
-  options: Parameters<Niivue['addVolumeFromUrl']>[0],
-): Promise<void> {
+/** `loadVolumes` (replace) or `addVolume`, with Niivue's parser errors (a trace
+ *  of its own internals, for a truncated or mislabelled file) replaced by one
+ *  reason. */
+async function addParsedVolume(nv: Niivue, options: ImageFromUrlOptions, replace: boolean): Promise<void> {
   try {
-    await nv.addVolumeFromUrl(options)
+    if (replace) await nv.loadVolumes([options])
+    else await nv.addVolume(options)
   } catch {
     throw new Error('not a readable volume')
   }
@@ -299,36 +260,31 @@ async function addVolume(
   name: string,
   opts: { opacity?: number; replace: boolean },
 ): Promise<string> {
+  // The cached bytes are handed over as `File`s: Niivue reads a `File` in its
+  // loader worker and takes the format from the file's name, with no fetch.
   if (PAIR_EXT.test(name)) {
-    const { hdrName, hdr, img } = await fetchPair(path)
-    // Niivue takes the paired image as a URL only, so the bytes held here are
-    // lent to it as an object URL for the length of the load.
-    const imgUrl = URL.createObjectURL(new Blob([img.buffer]))
-    try {
-      if (opts.replace) nv.volumes = []
-      await addParsedVolume(nv, {
-        url: hdrName,
+    const { hdrName, imgName, hdr, img } = await fetchPair(path)
+    await addParsedVolume(
+      nv,
+      {
+        url: new File([hdr.blob], hdrName),
+        urlImageData: new File([img.blob], imgName),
         name: hdrName,
-        buffer: hdr.buffer,
-        urlImgData: imgUrl,
         opacity: opts.opacity ?? 1,
-      })
-    } finally {
-      URL.revokeObjectURL(imgUrl)
-    }
+      },
+      opts.replace,
+    )
     // Rewriting either file makes it another image.
     return hdr.etag && img.etag ? `${hdr.etag} ${img.etag}` : ''
   }
   const entry = await fetchVolume(rawUrl(path), /\.nii\.gz$/i.test(name))
-  // Niivue reads `buffer` straight through and takes the format from `name`,
-  // leaving `url` as a label — no Blob copy, no object URL, and no fetch of it.
-  // `loadVolumes` cannot be used for this: it rebuilds its own options object
-  // and drops `buffer` on the way (Niivue 0.69), so the base volume is cleared
-  // and added instead. On this path the instance is always a fresh one with no
-  // volumes, but the contract should not depend on that.
+  // An inflated entry must not be named `.gz`, or Niivue would inflate it again.
   const as = entry.inflated ? name.replace(/\.gz$/i, '') : name
-  if (opts.replace) nv.volumes = []
-  await addParsedVolume(nv, { url: as, name: as, buffer: entry.buffer, opacity: opts.opacity ?? 1 })
+  await addParsedVolume(
+    nv,
+    { url: new File([entry.blob], as), name: as, opacity: opts.opacity ?? 1 },
+    opts.replace,
+  )
   return entry.etag
 }
 
@@ -338,9 +294,6 @@ interface OverlayInfo {
   maxLabel: number
   stats: LabelStat[]
   names: Map<number, string>
-  /** False when the file could not be routed through the atlas shader and is
-   *  drawn by Niivue's generic one, whose label colours are approximate. */
-  exactColors: boolean
   dims: [number, number, number]
   pixDims: [number, number, number]
   min: number
@@ -371,14 +324,14 @@ export interface ViewerSettings {
   crosshair: boolean
   /** WebGL MSAA edge anti-aliasing (browser picks the sample count). */
   antialias: boolean
-  /** Supersampling factor via forceDevicePixelRatio: 'native' matches the
+  /** Supersampling factor via Niivue's devicePixelRatio: 'native' matches the
    *  display, '2x'/'4x' render larger then downsample (smoother edges, more
    *  GPU). Both antialias and renderScale are set at
    *  canvas-attach time, so a change remounts the view rather than applying live. */
   renderScale: RenderScale
 }
 
-/** Map a RenderScale to Niivue's forceDevicePixelRatio (0 = window.devicePixelRatio). */
+/** Map a RenderScale to Niivue's devicePixelRatio (0 = window.devicePixelRatio). */
 const RENDER_SCALE_DPR: Record<RenderScale, number> = { native: 0, '2x': 2, '4x': 4 }
 
 const VIEWER_SETTINGS_KEY = 'medmcp.viewerSettings'
@@ -393,7 +346,7 @@ const DEFAULT_VIEWER_SETTINGS: ViewerSettings = {
   renderScale: 'native',
 }
 
-const SLICE_TYPE_BY_PLANE: Record<SlicePlane, SLICE_TYPE> = {
+const SLICE_TYPE_BY_PLANE: Record<SlicePlane, number> = {
   multiplanar: SLICE_TYPE.MULTIPLANAR,
   axial: SLICE_TYPE.AXIAL,
   coronal: SLICE_TYPE.CORONAL,
@@ -418,65 +371,34 @@ function loadViewerSettings(): ViewerSettings {
 }
 
 /** The crosshair's width on screen, in CSS pixels, at any window size, zoom
- *  or volume. Below one device pixel a line falls between pixel centres and
- *  vanishes from some panes; 1.5 shows every line at both 1x and 2x. */
-const CROSSHAIR_CSS_PX = 1.5
-
-/** Niivue draws the crosshair as geometry sized in millimetres and rebuilds it
- *  only when the crosshair moves. Forget the cached position so the next draw
- *  rebuilds it at the current width. */
-function rebuildCrosshair(nv: Niivue): void {
-  if (nv.crosshairs3D) nv.crosshairs3D.mm = Float32Array.of(NaN, NaN, NaN, NaN)
-}
-
-/** Keep the crosshair at CROSSHAIR_CSS_PX on screen. Niivue only sizes it in
- *  voxels, millimetres or a percent of the volume, so a fixed width turns
- *  thinner than a pixel on a small pane (it vanished depending on the window
- *  size). After every draw — Niivue calls drawScene for its own redraws too —
- *  the width is re-derived from the panes' scale and, when it changed, the
- *  scene is drawn once more. A width of 0 (crosshair off) is left alone. */
-function keepCrosshairOnScreen(nv: Niivue): void {
-  const draw = nv.drawScene.bind(nv)
-  nv.drawScene = () => {
-    const out = draw()
-    if (nv.opts.crosshairWidth <= 0) return out
-    let pxPerMm = Infinity
-    for (const tile of nv.screenSlices) {
-      if (tile.axCorSag === SLICE_TYPE.RENDER || tile.fovMM.length < 2 || tile.fovMM[0] <= 0) {
-        continue
-      }
-      pxPerMm = Math.min(pxPerMm, tile.leftTopWidthHeight[2] / tile.fovMM[0])
-    }
-    if (!Number.isFinite(pxPerMm) || pxPerMm <= 0) return out
-    const mm = (CROSSHAIR_CSS_PX * (nv.uiData.dpr || 1)) / pxPerMm
-    if (Math.abs(mm - nv.opts.crosshairWidth) <= 0.02 * mm) return out
-    nv.opts.crosshairWidth = mm
-    rebuildCrosshair(nv)
-    return draw()
-  }
-}
+ *  or volume. Niivue sizes it in canvas pixels, so it is scaled by the
+ *  render's pixel ratio. 2 draws it at the weight 0.69 showed: a 1.5 px line
+ *  comes out anti-aliased at about half its colour. */
+const CROSSHAIR_CSS_PX = 2
 
 /** Apply the full settings set to a live Niivue instance (idempotent).
- *  Niivue filters every layer the same way, and a label map sampled linearly
- *  blends ids into colours no label has — so a label overlay pins nearest. */
-function applyViewerSettings(nv: Niivue, s: ViewerSettings, labelOverlay: boolean): void {
-  nv.setInterpolation(s.interpolation === 'nearest' || labelOverlay)
-  nv.setRadiologicalConvention(s.radiological)
-  nv.setSliceType(SLICE_TYPE_BY_PLANE[s.slicePlane])
-  // In millimetres, re-derived after each draw (keepCrosshairOnScreen): any
-  // width above 0 turns it on, and the draw below corrects it.
-  nv.opts.crosshairWidthUnit = 'mm'
-  if (!s.crosshair) nv.setCrosshairWidth(0)
-  else if (nv.opts.crosshairWidth <= 0) nv.setCrosshairWidth(1)
-  rebuildCrosshair(nv)
-  nv.opts.multiplanarShowRender = s.showRender ? SHOW_RENDER.ALWAYS : SHOW_RENDER.NEVER
+ *  Sampling is chosen per volume: the scene-wide switch would force nearest on
+ *  every layer, and leaving a volume unset lets Niivue pick by its data. The
+ *  base follows the setting; a label overlay is always nearest, as a label map
+ *  sampled linearly blends ids into colours no label has. */
+function applyViewerSettings(nv: Niivue, s: ViewerSettings): void {
+  const nearest = s.interpolation === 'nearest'
+  nv.volumeIsNearestInterpolation = false
+  nv.volumes.forEach((vol, i) => {
+    const want = i === 0 ? nearest : isLabelColormap(vol) || nearest
+    if (vol.isNearestInterpolation !== want) void nv.setVolume(i, { isNearestInterpolation: want })
+  })
+  nv.isRadiological = s.radiological
+  nv.sliceType = SLICE_TYPE_BY_PLANE[s.slicePlane]
+  nv.crosshairWidth = s.crosshair ? CROSSHAIR_CSS_PX * nv.effectiveDevicePixelRatio : 0
+  nv.showRender = s.showRender ? SHOW_RENDER.ALWAYS : SHOW_RENDER.NEVER
   nv.drawScene()
 }
 
-// Niivue's INITIAL_SCENE_DATA, which it does not expose. Kept here so the reset
-// lands exactly where a freshly loaded volume starts.
-const INITIAL_AZIMUTH = 110
-const INITIAL_ELEVATION = 10
+/** True for a volume drawn through a label colour table (see styleOverlay). */
+function isLabelColormap(vol: NVImage): boolean {
+  return vol.colormapLabel != null
+}
 
 /** Zoom limits, and the factor one key press applies. */
 const ZOOM_MIN = 0.5
@@ -503,29 +425,44 @@ function wheelZoomFactor(e: WheelEvent): number {
 /** Slices back to 1x with the pan centred. Leaves the crosshair and the 3D
  *  render alone; the caller redraws. */
 function clearZoom(nv: Niivue): void {
-  nv.scene.pan2Dxyzmm = [0, 0, 0, 1]
+  nv.pan2Dxyzmm = [0, 0, 0, 1]
+}
+
+/** The point the 2D windows are centred on: the background volume's centre
+ *  when the slices follow its voxel grid, otherwise the scene's. */
+function zoomCentreMM(nv: Niivue): [number, number, number] {
+  const framed = nv.getScreenTiles().find((t) => t.frame)?.frame?.center
+  if (framed) return [framed[0], framed[1], framed[2]]
+  const { extentsMin: lo, extentsMax: hi } = nv.model
+  return [(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, (lo[2] + hi[2]) / 2]
 }
 
 /** Zoom the slices about the crosshair. The 3D render keeps its own scale
- *  (`volScaleMultiplier`, which a plain wheel over that tile changes).
+ *  (`scaleMultiplier`, which a plain wheel over that tile changes).
  *
- * `pan2Dxyzmm[3]` is the 2D zoom factor. The pan is shifted by the change in
- * zoom times the crosshair's millimetre position, so the structure under the
+ * `pan2Dxyzmm[3]` is the 2D zoom factor. The pan is moved so that the
  * crosshair stays put instead of the volume growing out of a corner — the same
- * correction Niivue applies on its own zoom path. Returns the zoom in force
- * afterwards.
+ * correction Niivue applies on its own wheel zoom, which offsets the pan by the
+ * crosshair's position relative to the window centre. Returns the zoom in
+ * force afterwards.
  */
 function applyZoom(nv: Niivue, factor: number): number {
-  const current = nv.scene.pan2Dxyzmm[3]
+  const pan = nv.pan2Dxyzmm
+  const current = pan[3]
   let next = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, current * factor))
   // Land on 1x exactly when a step comes within rounding of it, so zooming in
   // and back out clears the readout.
   if (Math.abs(next - 1) < 1e-6) next = 1
   if (next === current) return current
-  const change = current - next
-  const mm = nv.frac2mm(nv.scene.crosshairPos)
-  nv.scene.pan2Dxyzmm[3] = next
-  for (let i = 0; i < 3; i++) nv.scene.pan2Dxyzmm[i] += change * mm[i]
+  const anchor = nv.getCrosshairPos()
+  const centre = zoomCentreMM(nv)
+  const scale = current / next
+  const moved: [number, number, number, number] = [pan[0], pan[1], pan[2], next]
+  for (let i = 0; i < 3; i++) {
+    const offset = anchor[i] - centre[i]
+    moved[i] = scale * (offset + pan[i]) - offset
+  }
+  nv.pan2Dxyzmm = moved
   nv.drawScene()
   return next
 }
@@ -537,20 +474,19 @@ function zoomPercent(zoom: number): number {
 
 /** Return pan, zoom, rotation, and slice position to their just-loaded state.
  *
- * Deliberately not Niivue's `setDefaults()`: that also replaces the whole opts
- * object, which would undo the settings applied by `applyViewerSettings` and
- * re-enable Niivue's own drag-and-drop handler — the one this viewer switches
- * off so it cannot swallow overlay drops. Assigning the scene fields touches
- * the view and nothing else.
+ * Deliberately not Niivue's `resetSettings()`: that also returns every option
+ * to its default, which would undo the settings applied by
+ * `applyViewerSettings` and each volume's window and styling. Assigning the
+ * view fields touches the view and nothing else. *camera* is the 3D render's
+ * azimuth and elevation as the volume opened.
  */
-function resetView(nv: Niivue): void {
+function resetView(nv: Niivue, camera: { azimuth: number; elevation: number }): void {
   clearZoom(nv)
-  nv.scene.volScaleMultiplier = 1
-  nv.scene.renderAzimuth = INITIAL_AZIMUTH
-  nv.scene.renderElevation = INITIAL_ELEVATION
-  nv.scene.crosshairPos = [0.5, 0.5, 0.5]
-  nv.drawScene()
-  nv.createOnLocationChange()
+  nv.scaleMultiplier = 1
+  nv.azimuth = camera.azimuth
+  nv.elevation = camera.elevation
+  // Also redraws and reports the new location.
+  nv.crosshairPos = [0.5, 0.5, 0.5]
 }
 
 // ── Overlay styling ──────────────────────────────────────────────
@@ -575,10 +511,9 @@ async function describeOverlay(vol: NVImage, path: string, forcedKind: OverlayKi
   let stats: LabelStat[] = []
   let names = new Map<number, string>()
   let maxLabel = 0
-  let exactColors = true
   if (kind === 'label') {
     stats = labelStats(img, dims)
-    maxLabel = stats.length ? stats[stats.length - 1].id : Math.ceil(vol.global_max ?? 1)
+    maxLabel = stats.length ? stats[stats.length - 1].id : Math.ceil(vol.globalMax ?? 1)
     // A 4D label map (a cine segmentation) is counted one frame at a time, but
     // the colour table must cover every id in every frame.
     if ((vol.nFrame4D ?? 1) > 1) {
@@ -586,7 +521,6 @@ async function describeOverlay(vol: NVImage, path: string, forcedKind: OverlayKi
       for (let i = 0; i < img.length; i++) if (img[i] > m) m = img[i]
       maxLabel = Math.max(maxLabel, Math.ceil(m))
     }
-    exactColors = routeThroughAtlasShader(vol, maxLabel)
     names = await fetchLabelNames(path)
   }
   return {
@@ -594,13 +528,12 @@ async function describeOverlay(vol: NVImage, path: string, forcedKind: OverlayKi
     maxLabel,
     stats,
     names,
-    exactColors,
     dims,
     pixDims,
-    min: vol.global_min ?? 0,
-    max: vol.global_max ?? 1,
-    robustMin: vol.robust_min ?? vol.cal_min ?? 0,
-    robustMax: vol.robust_max ?? vol.cal_max ?? 1,
+    min: vol.globalMin ?? 0,
+    max: vol.globalMax ?? 1,
+    robustMin: vol.robustMin ?? vol.calMin ?? 0,
+    robustMax: vol.robustMax ?? vol.calMax ?? 1,
   }
 }
 
@@ -633,42 +566,69 @@ function defaultThreshold(info: OverlayInfo): number {
   return info.robustMin
 }
 
+/** Register the label colour table for ids 0..maxLabel with Niivue, once per
+ *  size, and return the name to give a volume. A table with `labels` makes
+ *  Niivue look each voxel's colour up by its integer id, with nearest sampling
+ *  and no display window: exact colours whatever the file's data type. */
+const labelColormapNames = new Map<number, string>()
+function labelColormapFor(nv: Niivue, maxLabel: number): string {
+  const n = Math.max(maxLabel, 1)
+  let name = labelColormapNames.get(n)
+  if (!name || !nv.hasColormap(name)) {
+    name = nv.addColormap(`medmcp-labels-${n}`, { ...buildLabelColormap(n, labelColor), labels: [] })
+    labelColormapNames.set(n, name)
+  }
+  return name
+}
+
+/** The label ids an isolation hides: every id up to *maxLabel* not in *keep*. */
+function hiddenLabelsFor(keep: readonly number[] | null, maxLabel: number): number[] {
+  if (!keep) return []
+  const shown = new Set(keep)
+  const hidden: number[] = []
+  for (let id = 1; id <= maxLabel; id++) if (!shown.has(id)) hidden.push(id)
+  return hidden
+}
+
 /** Apply the overlay's styling (kind, colormap, threshold, isolation, visibility)
- *  to the loaded overlay volume. Re-run on every state change. */
-function styleOverlay(nv: Niivue, ov: OverlayVol, state: OverlayState): void {
+ *  to the loaded overlay volume. Re-run on every state change. *nearest* is the
+ *  viewer's sampling setting, which a continuous overlay follows. */
+async function styleOverlay(
+  nv: Niivue,
+  ov: OverlayVol,
+  state: OverlayState,
+  nearest: boolean,
+): Promise<void> {
   const { vol, info } = ov
+  const index = nv.volumes.indexOf(vol)
+  if (index < 0) return
+  // The eye button hides by opacity rather than `visible`, so the readout keeps
+  // reporting the hidden overlay's value.
+  const opacity = state.hidden ? 0 : state.opacity
   if (info.kind === 'label') {
-    // Opaque background entry only on the atlas route: the generic fallback
-    // shader would paint id 0 with it.
-    vol.setColormapLabel(buildLabelColormap(Math.max(info.maxLabel, 1), labelColor, info.exactColors))
-    // Isolation zeroes the hidden ids in the uploaded voxels rather than making
-    // their colours transparent: Niivue's atlas shader averages a voxel's alpha
-    // with its six neighbours', so a transparent id next to a visible one would
-    // still be drawn at 1/7 — a faint shadow of the hidden structure. Id 0 is
-    // skipped before that step. The original data stays in `raw` for the
-    // readout and the legend's jump.
-    const key = state.isolate ? state.isolate.join(',') : ''
-    if (key !== ov.isolateKey) {
-      vol.img = state.isolate ? maskLabels(ov.raw, state.isolate, info.maxLabel) : ov.raw
-      ov.isolateKey = key
-    }
-    // The atlas shader (see routeThroughAtlasShader) takes colour and alpha
-    // straight from the table; these only matter on the generic fallback path.
-    vol.colormapType = COLORMAP_TYPE_TRANSPARENT_BELOW_MIN
-    vol.cal_min = 0.5
-    vol.cal_max = Math.max(info.maxLabel, 1) + 0.5
-  } else {
-    vol.colormapLabel = null
-    // The colormap setter re-histograms the whole volume; only touch it on a change.
-    if (vol.colormap !== state.colormap) vol.colormap = state.colormap
-    vol.colormapType = COLORMAP_TYPE_TRANSPARENT_BELOW_MIN
-    vol.cal_min = state.threshold ?? defaultThreshold(info)
+    // Isolation hides the other ids in Niivue's label lookup; the voxels and
+    // so the readout and the legend's jump keep the file's values.
+    await nv.setVolume(index, {
+      colormap: labelColormapFor(nv, info.maxLabel),
+      hiddenLabels: hiddenLabelsFor(state.isolate, info.maxLabel),
+      isNearestInterpolation: true,
+      opacity,
+    })
+    return
+  }
+  const calMin = state.threshold ?? defaultThreshold(info)
+  await nv.setVolume(index, {
+    // Changing the colormap re-histograms the whole volume; only on a change.
+    ...(vol.colormap !== state.colormap ? { colormap: state.colormap } : {}),
+    hiddenLabels: [],
+    colormapType: COLORMAP_TYPE.ZERO_TO_MAX_TRANSPARENT_BELOW_MIN,
+    calMin,
     // Top of the colour scale at the robust maximum, not the global one: a few
     // bright voxels would otherwise squeeze everything else into the dark end.
-    vol.cal_max = Math.max(info.robustMax, vol.cal_min + 1e-6)
-  }
-  vol.opacity = state.hidden ? 0 : state.opacity
-  nv.updateGLVolume()
+    calMax: Math.max(info.robustMax, calMin + 1e-6),
+    isNearestInterpolation: nearest,
+    opacity,
+  })
 }
 
 // ── Readout ──────────────────────────────────────────────────────
@@ -712,26 +672,8 @@ type OverlayVol = {
   path: string
   vol: NVImage
   info: OverlayInfo
-  /** The loaded voxels, untouched by isolation (`vol.img` may be a masked copy). */
+  /** The loaded voxels, in the file's own voxel order. */
   raw: NonNullable<NVImage['img']>
-  /** The isolation `vol.img` currently reflects ('' = none). */
-  isolateKey: string
-}
-
-/** A copy of *raw* with every id not in *keep* set to 0 (background). */
-function maskLabels(
-  raw: NonNullable<NVImage['img']>,
-  keep: readonly number[],
-  maxLabel: number,
-): NonNullable<NVImage['img']> {
-  const table = new Uint8Array(Math.max(0, Math.floor(maxLabel)) + 1)
-  for (const id of keep) if (id >= 0 && id < table.length) table[id] = 1
-  const out = new (raw.constructor as new (n: number) => typeof raw)(raw.length)
-  for (let i = 0; i < raw.length; i++) {
-    const v = raw[i]
-    out[i] = v > 0 && v < table.length && table[v] === 1 ? v : 0
-  }
-  return out
 }
 
 /**
@@ -818,6 +760,10 @@ function VolumeView({
   }, [onOverlayChange])
   // The pane the pointer was last over, for keyboard slice stepping.
   const paneRef = useRef(0)
+  // True while a pan drag (middle button, or shift/ctrl + left) is held.
+  const panDragRef = useRef(false)
+  // The 3D render's camera as the volume opened, for the reset button.
+  const cameraRef = useRef({ azimuth: 0, elevation: 0 })
 
   // Size the dropzone (Niivue's observed parent) to the panel. We NEVER do this
   // during a separator drag: Niivue leaks GPU resources each time its canvas
@@ -875,7 +821,7 @@ function VolumeView({
       const nv = nvRef.current
       if (!nv || nv.volumes.length === 0) return
       const zooming = e.ctrlKey || e.metaKey
-      const panning = nv.uiData.activeDragMode === DRAG_MODE.pan
+      const panning = panDragRef.current
       if (!zooming && !panning) return
       e.preventDefault()
       e.stopPropagation()
@@ -910,37 +856,28 @@ function VolumeView({
     const canvas = canvasRef.current
     if (!nv || !canvas || nv.volumes.length === 0) return
     const rect = canvas.getBoundingClientRect()
-    const dpr = nv.uiData.dpr ?? 1
+    const dpr = nv.effectiveDevicePixelRatio
     const x = (clientX - rect.left) * dpr
     const y = (clientY - rect.top) * dpr
-    const tile = nv.screenSlices.find((t) => {
-      const [l, tp, w, h] = t.leftTopWidthHeight
-      return x >= l && x < l + w && y >= tp && y < tp + h
+    const hit = nv.hitTest(x, y)
+    if (!hit || hit.isRender || hit.sliceType > 2) return
+    paneRef.current = hit.sliceType
+    // World mm, picked on the slice under the pointer as a click would be.
+    const mm = nv.canvasToMM(x, y)
+    if (!mm) return
+    // Each volume read at its own voxel (RAS order), as Niivue's readout does.
+    const voxOf = (i: number) => nv.mm2vox(mm, i)?.map(Math.round) as [number, number, number] | undefined
+    // canvasToMM also answers off the image (anywhere in the tile); keep the
+    // last readout there, as 0.69's canvasPos2frac (-1 outside) did.
+    const vox0 = voxOf(0)
+    const dims0 = (nv.volumes[0].dimsRAS ?? nv.volumes[0].dims).slice(1, 4) // [ndim, x, y, z]
+    if (!vox0 || vox0.some((c, a) => !(c >= 0 && c < dims0[a]))) return
+    const values = nv.volumes.map((v, i) => {
+      const vx = voxOf(i)
+      return vx ? getVoxelValue(v, vx[0], vx[1], vx[2], v.frame4D ?? 0) : NaN
     })
-    if (!tile || tile.axCorSag > 2) return
-    paneRef.current = tile.axCorSag
-    const frac = nv.canvasPos2frac([x, y])
-    if (frac[0] < 0) return
-    // World mm (isForceSliceMM): without it Niivue returns its orthogonalised
-    // slice space, which differs from world on an oblique scan.
-    const mm = nv.frac2mm(frac, 0, true)
-    const vox = nv.frac2vox(frac)
-    const values = nv.volumes.map((v) => {
-      const vx = v.mm2vox([mm[0], mm[1], mm[2]])
-      return v.getValue(vx[0], vx[1], vx[2], v.frame4D)
-    })
-    // The overlay's uploaded voxels may be masked by isolation; report the file's.
-    const ov = overlayVolRef.current
-    if (ov && values.length > 1 && ov.vol.img !== ov.raw) {
-      const [nx, ny, nz] = ov.info.dims
-      const [i, j, k] = ov.vol.mm2vox([mm[0], mm[1], mm[2]])
-      values[1] =
-        i >= 0 && j >= 0 && k >= 0 && i < nx && j < ny && k < nz
-          ? ov.raw[i + j * nx + k * nx * ny + ov.vol.frame4D * nx * ny * nz]
-          : NaN
-    }
     hoverNext.current = {
-      vox: [vox[0], vox[1], vox[2]],
+      vox: vox0,
       mm: [mm[0], mm[1], mm[2]],
       baseValue: values[0] ?? NaN,
       overlayValue: values.length > 1 ? values[1] : null,
@@ -954,8 +891,7 @@ function VolumeView({
   }, [])
 
   /** Show frame `f` of a 4D base (wrapping), and the same frame of a 4D
-   *  overlay so a cine segmentation stays on its image. Both volumes are
-   *  switched before the one GL update. */
+   *  overlay so a cine segmentation stays on its image. */
   const applyFrame = useCallback((f: number) => {
     const nv = nvRef.current
     if (!nv || nv.volumes.length === 0) return
@@ -965,10 +901,14 @@ function VolumeView({
     const ov = overlayVolRef.current
     const ovFrames = ov?.vol.nFrame4D ?? 1
     const ovNext = Math.min(next, ovFrames - 1)
-    const changed = base.frame4D !== next || (ov != null && ov.vol.frame4D !== ovNext)
-    base.frame4D = next
-    if (ov) ov.vol.frame4D = ovNext
-    if (changed) nv.updateGLVolume()
+    const baseChanged = (base.frame4D ?? 0) !== next
+    const ovIndex = ov ? nv.volumes.indexOf(ov.vol) : -1
+    const ovChanged = ov != null && ovIndex > 0 && (ov.vol.frame4D ?? 0) !== ovNext
+    const changed = baseChanged || ovChanged
+    const switched = Promise.all([
+      baseChanged ? nv.setVolume(0, { frame4D: next }) : undefined,
+      ovChanged ? nv.setVolume(ovIndex, { frame4D: ovNext }) : undefined,
+    ])
     if (ov && ovFrames > 1 && ov.info.kind === 'label' && changed) {
       // The legend counts the frame on screen.
       ov.info = { ...ov.info, stats: labelStats(ov.raw, ov.info.dims, ovNext) }
@@ -977,8 +917,9 @@ function VolumeView({
     frameRef.current = next
     lastFrameByPath.set(path, next)
     setFrame(next)
+    // Re-read a still pointer once the frame is switched: setVolume is async.
     const p = pointerRef.current
-    if (p) sampleAt(p.x, p.y)
+    if (p) void switched.then(() => sampleAt(p.x, p.y))
   }, [path, sampleAt])
 
   /** Bring the overlaid volume in line with the latest overlay state: load a
@@ -993,13 +934,11 @@ function VolumeView({
     const current = overlayVolRef.current
     try {
       if (current && current.path === state.path && (!state.kind || state.kind === current.info.kind)) {
-        styleOverlay(nv, current, state)
+        await styleOverlay(nv, current, state, settingsRef.current.interpolation === 'nearest')
         return
       }
       // Drop every overlay, whatever got stacked (index 0 is the base image).
-      while (nv.volumes.length > 1) {
-        nv.removeVolume(nv.volumes[nv.volumes.length - 1])
-      }
+      while (nv.volumes.length > 1) await nv.removeVolume(nv.volumes.length - 1)
       overlayVolRef.current = null
       setOverlayVol(null)
       if (state.path) {
@@ -1017,32 +956,25 @@ function VolumeView({
           vol,
           info,
           raw: vol.img ?? new Uint8Array(),
-          isolateKey: '',
         }
-        styleOverlay(nv, loaded, overlayRef.current)
+        await styleOverlay(nv, loaded, overlayRef.current, settingsRef.current.interpolation === 'nearest')
         overlayVolRef.current = loaded
         setOverlayVol(loaded)
         // A 4D overlay joins the base on its current frame.
         if ((vol.nFrame4D ?? 1) > 1) applyFrame(frameRef.current)
       }
-      // The overlay set changed: a label map pins nearest sampling.
-      nv.setInterpolation(
-        settingsRef.current.interpolation === 'nearest' ||
-          overlayVolRef.current?.info.kind === 'label',
-      )
     } catch (e) {
       // A torn-down instance must not clear the overlay a newer mount is restoring.
       if (nvRef.current !== nv) return
       // Leave the base image alone on screen: drop whatever the failed attempt
       // added before it broke, so no layer is drawn that no control addresses.
       try {
-        while (nv.volumes.length > 1) nv.removeVolume(nv.volumes[nv.volumes.length - 1])
+        while (nv.volumes.length > 1) await nv.removeVolume(nv.volumes.length - 1)
       } catch {
         // best-effort; the base volume is index 0 and was not touched
       }
       overlayVolRef.current = null
       setOverlayVol(null)
-      nv.setInterpolation(settingsRef.current.interpolation === 'nearest')
       // Superseded by a newer choice: that one's own pass reports its outcome.
       if (overlayRef.current.path !== state.path) return
       const name = state.path.split('/').pop() ?? state.path
@@ -1058,31 +990,41 @@ function VolumeView({
     if (!canvas) return
     const s0 = settingsRef.current
     const nv = new Niivue({
-      // Seed the creation-time opts from the current viewer settings (the rest
-      // are applied after load / live). Nearest interpolation keeps a
-      // segmentation overlay's integer labels crisp instead of blending IDs at
-      // boundaries; native DPR renders crisp slices; the 3D render is part of
-      // the multiplanar layout. All are user-toggleable in the viewer settings.
-      isNearestInterpolation: s0.interpolation === 'nearest',
-      forceDevicePixelRatio: RENDER_SCALE_DPR[s0.renderScale],
-      multiplanarShowRender: s0.showRender ? SHOW_RENDER.ALWAYS : SHOW_RENDER.NEVER,
-      backColor: [0, 0, 0, 1],
-      // Suppress Niivue's own canvas "loading ..." text — our spinner overlay
-      // is the single loading affordance.
-      loadingText: '',
-      // Niivue's own canvas drop handler stopPropagation()s every drop (to load
-      // OS files as a new base image). We handle overlay drops ourselves in the
-      // capture phase, so disable Niivue's to avoid it hijacking the base image.
-      dragAndDropEnabled: false,
+      // Seed the creation-time options from the current viewer settings (the
+      // rest are applied after load / live). Sampling is set per volume once
+      // loaded (applyViewerSettings); native DPR renders crisp slices; the 3D
+      // render is part of the multiplanar layout. All are user-toggleable in
+      // the viewer settings.
+      devicePixelRatio: RENDER_SCALE_DPR[s0.renderScale],
+      showRender: s0.showRender ? SHOW_RENDER.ALWAYS : SHOW_RENDER.NEVER,
+      backgroundColor: [0, 0, 0, 1],
+      // The label legend and its names are this viewer's own panel.
+      isLegendVisible: false,
+      // Suppress Niivue's own canvas text before a volume is shown — our
+      // spinner overlay is the single loading affordance.
+      placeholderText: '',
+      // Niivue's own canvas drop handler loads a dropped file as a new base
+      // image (and Cmd/Ctrl+C/V copy and paste scenes). We handle overlay drops
+      // ourselves in the capture phase, so turn Niivue's off.
+      isDragDropEnabled: false,
+      // As 0.69 drew it: no orientation cube, and a crosshair without a gap
+      // at its centre. (Unlike 0.69 it also shows in the 3D render:
+      // is3DCrosshairVisible = false hides the 2D crosshair as well.)
+      isOrientCubeVisible: false,
+      crosshairGap: 0,
+      // Left-drag moves the crosshair, right-drag sets the window from a box:
+      // what the status bar's Window hint promises. Niivue pans on a
+      // middle-button drag whatever these say.
+      primaryDragMode: DRAG_MODE.crosshair,
+      secondaryDragMode: DRAG_MODE.contrast,
     })
     nvRef.current = nv
-    keepCrosshairOnScreen(nv)
     // Crosshair readout. Niivue fires this on every pointer move over the
     // canvas; coalesce to one React update per frame.
     let pending: Readout | null = null
     let raf = 0
-    nv.onLocationChange = (location: unknown) => {
-      const loc = location as NiiVueLocation
+    nv.addEventListener('locationChange', (e) => {
+      const loc: NiiVueLocation = e.detail
       const base = loc.values[0]
       const ov = loc.values[1]
       pending = {
@@ -1097,15 +1039,36 @@ function VolumeView({
           if (pending) setReadout(pending)
         })
       }
-    }
+    })
     // Right-drag (Niivue's contrast mode) changes the base window; mirror it.
-    nv.onIntensityChange = (vol: NVImage) => {
-      if (vol === nv.volumes[0]) {
-        const next = { min: vol.cal_min ?? 0, max: vol.cal_max ?? 1 }
-        lastWindowByPath.set(path, next)
-        setWin(next)
-      }
+    nv.addEventListener('volumeUpdated', (e) => {
+      const { volumeIndex, volume, changes } = e.detail
+      if (volumeIndex !== 0 || (changes.calMin === undefined && changes.calMax === undefined)) return
+      const next = { min: volume.calMin, max: volume.calMax }
+      lastWindowByPath.set(path, next)
+      setWin(next)
+    })
+    // Zoomed in, the reader has to be able to pan. Niivue already pans on a
+    // middle-button drag, which a trackpad or a two-button mouse cannot do, so
+    // panning is also put on shift/ctrl + left: the left button's drag mode is
+    // chosen as each press starts (capture phase, before Niivue's own
+    // handler) and put back on release, since Niivue's plain wheel zooms
+    // instead of scrolling while either drag mode is a pan. Shift as well as
+    // ctrl because macOS turns a ctrl-click into a right-click.
+    const drop = dropRef.current
+    const onPanPress = (e: PointerEvent) => {
+      const pan = e.button === 1 || (e.button === 0 && (e.shiftKey || e.ctrlKey))
+      panDragRef.current = pan
+      if (e.button === 0) nv.primaryDragMode = pan ? DRAG_MODE.pan : DRAG_MODE.crosshair
     }
+    const onPanRelease = () => {
+      if (!panDragRef.current) return
+      panDragRef.current = false
+      nv.primaryDragMode = DRAG_MODE.crosshair
+    }
+    drop?.addEventListener('pointerdown', onPanPress, { capture: true })
+    window.addEventListener('pointerup', onPanRelease)
+    window.addEventListener('pointercancel', onPanRelease)
     let cancelled = false
     // The base file's validator, for the zoom/pan memory (see lastViewByPath).
     let baseEtag = ''
@@ -1117,72 +1080,52 @@ function VolumeView({
         // (3D render, crosshair, slice boundaries) but multiplies the
         // framebuffer's GPU memory — the trigger for WebGL context loss on
         // memory-constrained GPUs — so it's toggleable. Independent of the
-        // render scale (supersampling), which is set via forceDevicePixelRatio.
+        // render scale (supersampling), which is set via devicePixelRatio.
         await nv.attachToCanvas(canvas, s0.antialias)
-        // Niivue makes the canvas focusable and binds its own hotkeys to it
-        // (V cycles the layout, M the drag mode, H/J/K/L move the crosshair),
-        // which would silently diverge from the settings shown. Keep focus on
-        // the dropzone, whose handler owns the keys; wheel scrolling does not
-        // need focus.
+        // Niivue's own hotkey groups are off unless enabled, and none is. Keep
+        // focus on the dropzone all the same, whose handler owns the keys;
+        // wheel scrolling does not need focus.
         canvas.removeAttribute('tabindex')
-        // Zoomed in, the reader has to be able to pan. Niivue already pans on
-        // a middle-button drag whatever the drag mode, which a trackpad or a
-        // two-button mouse cannot do, so panning is also put on shift/ctrl +
-        // left. The middle and right buttons are spelled out as what they
-        // already did: right-drag windowing is what the status bar's Window
-        // hint promises. Shift as well as ctrl because macOS turns a
-        // ctrl-click into a right-click.
-        nv.setMouseEventConfig({
-          leftButton: {
-            primary: DRAG_MODE.crosshair,
-            withShift: DRAG_MODE.pan,
-            withCtrl: DRAG_MODE.pan,
-          },
-          rightButton: DRAG_MODE.contrast,
-          centerButton: DRAG_MODE.pan,
-        })
-        // Niivue streams the download/inflate, but parsing the volume and the
-        // initial WebGL upload + 3D render run synchronously on the main thread
-        // — a big volume briefly freezes the tab. Yield a frame here so the
-        // loading overlay actually paints before that blocking work starts,
-        // instead of the viewer just appearing hung.
+        // Niivue parses the file in a worker, but the WebGL upload and first
+        // 3D render run on the main thread — a big volume briefly freezes the
+        // tab. Yield a frame here so the loading overlay actually paints
+        // before that blocking work starts, instead of the viewer just
+        // appearing hung.
         await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
         if (cancelled) return
         baseEtag = await loadVolume(nv, path, { replace: true })
         if (cancelled) return
-        applyViewerSettings(nv, settingsRef.current, overlayVolRef.current?.info.kind === 'label')
+        applyViewerSettings(nv, settingsRef.current)
+        // Where the reset button returns the 3D render to.
+        cameraRef.current = { azimuth: nv.azimuth, elevation: nv.elevation }
         const base = nv.volumes[0]
         const hdr = base.hdr
-        const gmin = base.global_min ?? 0
-        const gmax = base.global_max ?? 1
+        const gmin = base.globalMin ?? 0
+        const gmax = base.globalMax ?? 1
         setBaseInfo({
           dims: [hdr?.dims[1] ?? 0, hdr?.dims[2] ?? 0, hdr?.dims[3] ?? 0],
           pixDims: [hdr?.pixDims[1] ?? 1, hdr?.pixDims[2] ?? 1, hdr?.pixDims[3] ?? 1],
           min: gmin,
           max: gmax,
-          robustMin: base.robust_min ?? base.cal_min ?? gmin,
-          robustMax: base.robust_max ?? base.cal_max ?? gmax,
+          robustMin: base.robustMin ?? base.calMin ?? gmin,
+          robustMax: base.robustMax ?? base.calMax ?? gmax,
           frames: base.nFrame4D ?? 1,
           isCT: looksLikeCT(gmin, gmax),
         })
         // A window chosen before the rebuild (or the last time this file was
         // open) takes precedence over the header's.
         const kept = lastWindowByPath.get(path)
-        if (kept) {
-          base.cal_min = kept.min
-          base.cal_max = kept.max
-          nv.updateGLVolume()
-        }
-        setWin({ min: base.cal_min ?? gmin, max: base.cal_max ?? gmax })
+        if (kept) await nv.setVolume(0, { calMin: kept.min, calMax: kept.max })
+        if (cancelled) return
+        setWin({ min: base.calMin ?? gmin, max: base.calMax ?? gmax })
         // Likewise the zoom and pan from before a rebuild, unless the file
         // has been rewritten since: they described the old image.
         const keptView = lastViewByPath.get(path)
         if (keptView && keptView.etag === baseEtag) {
           const [px, py, pz, pzoom] = keptView.pan
-          nv.scene.pan2Dxyzmm = [px, py, pz, pzoom]
-          nv.scene.crosshairPos = [...keptView.crosshair]
+          nv.pan2Dxyzmm = [px, py, pz, pzoom]
+          nv.crosshairPos = [...keptView.crosshair]
           setZoom(pzoom)
-          nv.drawScene()
         } else {
           lastViewByPath.delete(path)
         }
@@ -1209,10 +1152,10 @@ function VolumeView({
     return () => {
       cancelled = true
       // Remember the zoom, pan and crosshair for the remount a resize or a
-      // reopen brings. Read before cleanup() below, while the scene is intact.
+      // reopen brings. Read before destroy() below, while the scene is intact.
       if (nv.volumes.length > 0) {
-        const [px, py, pz, pzoom] = nv.scene.pan2Dxyzmm
-        const [cx, cy, cz] = nv.scene.crosshairPos
+        const [px, py, pz, pzoom] = nv.pan2Dxyzmm
+        const [cx, cy, cz] = nv.crosshairPos
         const moved = pzoom !== 1 || px !== 0 || py !== 0 || pz !== 0
         if (moved || cx !== 0.5 || cy !== 0.5 || cz !== 0.5) {
           lastViewByPath.set(path, {
@@ -1227,17 +1170,24 @@ function VolumeView({
       nvRef.current = null
       overlayVolRef.current = null
       if (raf) cancelAnimationFrame(raf)
+      drop?.removeEventListener('pointerdown', onPanPress, { capture: true })
+      window.removeEventListener('pointerup', onPanRelease)
+      window.removeEventListener('pointercancel', onPanRelease)
+      panDragRef.current = false
       // The hover frame (hoverRaf) is left to fire: a setState after unmount
       // is a no-op in React 19, and touching that ref here would make the
       // pointer handler's writes trip react-hooks/immutability.
       // Each opened file (and each resize-settle) remounts this view and builds
-      // a fresh Niivue + WebGL context. cleanup() removes Niivue's observers and
-      // listeners, then we force-release the GL context: browsers cap live
-      // contexts (~16) and drop the oldest once exceeded, which janks the whole
-      // tab — so a long session must not leak them.
+      // a fresh Niivue + WebGL context. destroy() removes Niivue's observers,
+      // listeners and GPU resources but leaves the context alive, so we
+      // force-release it: browsers cap live contexts (~16) and drop the oldest
+      // once exceeded, which janks the whole tab — so a long session must not
+      // leak them. Asking the canvas for its context returns the live one;
+      // asked before destroy(), in case that detaches the canvas.
       try {
-        nv.cleanup()
-        nv.gl?.getExtension('WEBGL_lose_context')?.loseContext()
+        const gl = canvas.getContext('webgl2')
+        nv.destroy()
+        gl?.getExtension('WEBGL_lose_context')?.loseContext()
       } catch {
         // best-effort teardown
       }
@@ -1250,7 +1200,7 @@ function VolumeView({
   // mount before the volume has loaded; the load effect applies settings then.
   useEffect(() => {
     const nv = nvRef.current
-    if (nv && nv.volumes.length > 0) applyViewerSettings(nv, settings, overlayVolRef.current?.info.kind === 'label')
+    if (nv && nv.volumes.length > 0) applyViewerSettings(nv, settings)
   }, [settings])
 
   // Restore the default view when the panel's reset button fires. Token 0 is the
@@ -1260,7 +1210,7 @@ function VolumeView({
     if (resetToken === 0) return
     const nv = nvRef.current
     if (nv && nv.volumes.length > 0) {
-      resetView(nv)
+      resetView(nv, cameraRef.current)
       lastViewByPath.delete(path)
       setZoom(1)
       applyFrame(0)
@@ -1278,11 +1228,10 @@ function VolumeView({
   useEffect(() => {
     if (snapshotToken === 0) return
     const nv = nvRef.current
-    const canvas = canvasRef.current
-    if (!nv || !canvas || nv.volumes.length === 0) return
+    if (!nv || nv.volumes.length === 0) return
     const stem = (path.split('/').pop() ?? 'volume').replace(VOLUME_EXT_I, '')
-    nv.drawScene()
-    saveCanvasPng(canvas, `${stem}.png`)
+    const image = nv.getCanvasImage()
+    if (image) saveImagePng(image, `${stem}.png`)
   }, [snapshotToken, path])
 
   // Every overlay change goes through the serialized chain; applyOverlay works
@@ -1313,6 +1262,10 @@ function VolumeView({
   const onDragOver = (e: React.DragEvent) => {
     if (e.dataTransfer.types.includes(DRAG_PATH_MIME) || isOverlayCandidate(getDraggedFilePath())) {
       e.preventDefault()
+      // Kept from the canvas: Niivue's own dragover handler runs even with its
+      // drag and drop off and sets dropEffect to "copy", which a move-only
+      // drag from the explorer does not allow, so the browser never fires drop.
+      e.stopPropagation()
       setDragOver(true)
     }
   }
@@ -1375,7 +1328,7 @@ function VolumeView({
     const plane = settingsRef.current.slicePlane
     const pane =
       plane === 'axial' ? 0 : plane === 'coronal' ? 1 : plane === 'sagittal' ? 2 : paneRef.current
-    // moveCrosshairInVox redraws and fires onLocationChange itself.
+    // moveCrosshairInVox redraws and fires locationChange itself.
     if (pane === 0) nv.moveCrosshairInVox(0, 0, step)
     else if (pane === 1) nv.moveCrosshairInVox(0, step, 0)
     else nv.moveCrosshairInVox(step, 0, 0)
@@ -1395,17 +1348,15 @@ function VolumeView({
   const applyWindow = (min: number, max: number) => {
     const nv = nvRef.current
     if (!nv || nv.volumes.length === 0) return
-    const base = nv.volumes[0]
-    base.cal_min = Math.min(min, max)
-    base.cal_max = Math.max(min, max)
-    nv.updateGLVolume()
-    lastWindowByPath.set(path, { min: base.cal_min, max: base.cal_max })
-    setWin({ min: base.cal_min, max: base.cal_max })
+    const next = { min: Math.min(min, max), max: Math.max(min, max) }
+    void nv.setVolume(0, { calMin: next.min, calMax: next.max })
+    lastWindowByPath.set(path, next)
+    setWin(next)
   }
 
   /** Move the crosshair into a label: its centroid, or — for a curved or
    *  hollow structure whose centroid lies outside it — the nearest voxel that
-   *  carries the id (native voxel → world mm → frac). */
+   *  carries the id (native voxel → world mm). */
   const jumpToLabel = (stat: LabelStat) => {
     const nv = nvRef.current
     const ov = overlayVolRef.current
@@ -1445,10 +1396,8 @@ function VolumeView({
     for (let r = 0; r < 3; r++) {
       mm[r] = affine[r][0] * i + affine[r][1] * j + affine[r][2] * k + affine[r][3]
     }
-    const frac = nv.mm2frac(mm, 0, true)
-    nv.scene.crosshairPos = [frac[0], frac[1], frac[2]]
-    nv.drawScene()
-    nv.createOnLocationChange()
+    // Redraws and reports the new location.
+    nv.setCrosshairPos(mm)
   }
 
   const toggleIsolate = (id: number) => {
@@ -1695,20 +1644,24 @@ function VolumeView({
 }
 
 
-/** Download the WebGL canvas as an opaque PNG. The GL framebuffer keeps partial
- *  alpha where the crosshair and anti-aliased edges were blended; on screen the
- *  browser composites that over the dark page, but an exported file would show
- *  it washed out over white in any image viewer — so flatten onto the viewer's
- *  black first. Must run right after a draw: the buffer is not preserved. */
-function saveCanvasPng(canvas: HTMLCanvasElement, filename: string): void {
+/** Download a frame Niivue drew (`getCanvasImage`) as an opaque PNG. The frame
+ *  keeps partial alpha where the crosshair and anti-aliased edges were blended;
+ *  on screen the browser composites that over the dark page, but an exported
+ *  file would show it washed out over white in any image viewer — so flatten
+ *  onto the viewer's black first. */
+function saveImagePng(image: ImageData, filename: string): void {
+  const frame = document.createElement('canvas')
+  frame.width = image.width
+  frame.height = image.height
+  frame.getContext('2d')?.putImageData(image, 0, 0)
   const flat = document.createElement('canvas')
-  flat.width = canvas.width
-  flat.height = canvas.height
+  flat.width = image.width
+  flat.height = image.height
   const ctx = flat.getContext('2d')
   if (!ctx) return
   ctx.fillStyle = '#000'
   ctx.fillRect(0, 0, flat.width, flat.height)
-  ctx.drawImage(canvas, 0, 0)
+  ctx.drawImage(frame, 0, 0)
   flat.toBlob((blob) => {
     if (!blob) return
     const a = document.createElement('a')
@@ -1858,9 +1811,6 @@ function LabelLegend({
           No names. Add <code>{labelFileCandidates(path)[0].split('/').pop()}</code> beside the
           file.
         </div>
-      )}
-      {!info.exactColors && (
-        <div className="label-legend-foot">Colours are approximate for this file type.</div>
       )}
     </div>
   )

@@ -113,21 +113,20 @@ package dependencies and are attributed in [`NOTICE`](NOTICE) instead.
 | zipp | 3.23.1 | MIT |
 | zstandard | 0.25.0 | BSD-3-Clause |
 
-## JavaScript / frontend (160 packages, production closure)
+## JavaScript / frontend (159 packages, production closure)
 
 | Component | Version | License |
 | --- | --- | --- |
 | @babel/runtime | 7.29.10 | MIT |
+| @cbor-extract/cbor-extract-linux-x64 | 2.2.3 | MIT |
 | @fontsource/inter | 5.3.0 | OFL-1.1 |
 | @fontsource/jetbrains-mono | 5.3.0 | OFL-1.1 |
 | @lobehub/icons-static-svg | 1.106.0 | MIT |
-| @lukeed/csprng | 1.1.0 | MIT |
-| @lukeed/uuid | 2.0.1 | MIT |
-| @niivue/niivue | 0.69.0 | BSD-2-Clause |
+| @niivue/niivue | 1.0.0-rc.374 | BSD-2-Clause |
+| @niivue/uikit | 1.0.0-rc.268 | BSD-2-Clause |
 | @react-dnd/asap | 5.0.2 | MIT |
 | @react-dnd/invariant | 4.0.2 | MIT |
 | @react-dnd/shallowequal | 4.0.2 | MIT |
-| @rollup/rollup-linux-x64-gnu | 4.62.2 | MIT |
 | @types/debug | 4.1.13 | MIT |
 | @types/estree | 1.0.9 | MIT |
 | @types/estree-jsx | 1.0.5 | MIT |
@@ -140,22 +139,26 @@ package dependencies and are attributed in [`NOTICE`](NOTICE) instead.
 | @types/react-window | 1.8.8 | MIT |
 | @types/unist | 3.0.3 | MIT |
 | @ungap/structured-clone | 1.3.1 | ISC |
-| @zarrita/storage | 0.1.4 | MIT |
-| array-equal | 1.0.2 | MIT |
+| @webgpu/types | 0.1.74 | BSD-3-Clause |
 | bail | 2.0.2 | MIT |
+| cbor-extract | 2.2.3 | MIT |
+| cbor-x | 1.6.12 | MIT |
 | ccount | 2.0.1 | MIT |
 | character-entities | 2.0.2 | MIT |
 | character-entities-html4 | 2.1.0 | MIT |
 | character-entities-legacy | 3.0.0 | MIT |
 | character-reference-invalid | 2.0.1 | MIT |
+| clipper2-ts | 2.0.1 | BSL-1.0 |
 | comma-separated-tokens | 2.0.3 | MIT |
 | commander | 15.0.0 | MIT |
 | csstype | 3.2.3 | MIT |
 | debug | 4.4.3 | MIT |
 | decode-named-character-reference | 1.3.0 | MIT |
 | dequal | 2.0.3 | MIT |
+| detect-libc | 2.1.2 | Apache-2.0 |
 | devlop | 1.1.0 | MIT |
 | dnd-core | 16.0.1 | MIT |
+| earcut | 3.3.0 | ISC |
 | entities | 6.0.1 | BSD-2-Clause |
 | escape-string-regexp | 5.0.0 | MIT |
 | estree-util-is-identifier-name | 3.0.0 | MIT |
@@ -231,8 +234,8 @@ package dependencies and are attributed in [`NOTICE`](NOTICE) instead.
 | micromark-util-symbol | 2.0.1 | MIT |
 | micromark-util-types | 2.0.2 | MIT |
 | ms | 2.1.3 | MIT |
-| nifti-reader-js | 0.8.0 | MIT |
-| numcodecs | 0.3.2 | MIT |
+| nifti-reader-js | 0.8.1 | MIT |
+| node-gyp-build-optional-packages | 5.1.1 | MIT |
 | parse-entities | 4.0.2 | MIT |
 | parse5 | 7.3.0 | MIT |
 | property-information | 7.2.0 | MIT |
@@ -246,7 +249,6 @@ package dependencies and are attributed in [`NOTICE`](NOTICE) instead.
 | react-resizable-panels | 4.24.1 | MIT |
 | react-window | 1.8.11 | MIT |
 | redux | 4.2.1 | MIT |
-| reference-spec-reader | 0.2.0 | MIT |
 | rehype-katex | 7.0.1 | MIT |
 | remark-gfm | 4.0.1 | MIT |
 | remark-math | 6.0.0 | MIT |
@@ -269,11 +271,8 @@ package dependencies and are attributed in [`NOTICE`](NOTICE) instead.
 | unist-util-stringify-position | 4.0.0 | MIT |
 | unist-util-visit | 5.1.0 | MIT |
 | unist-util-visit-parents | 6.0.2 | MIT |
-| unzipit | 1.4.3 | MIT |
-| uzip-module | 1.0.3 | MIT |
 | vfile | 6.0.3 | MIT |
 | vfile-location | 5.0.3 | MIT |
 | vfile-message | 4.0.3 | MIT |
 | web-namespaces | 2.0.1 | MIT |
-| zarrita | 0.5.4 | MIT |
 | zwitch | 2.0.4 | MIT |
